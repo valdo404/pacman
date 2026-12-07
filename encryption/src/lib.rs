@@ -1,45 +1,32 @@
 use base32::{decode, encode, Alphabet};
 use bytes::{Bytes, BytesMut};
+use futures::stream::Once;
 use futures::Stream;
+use futures::StreamExt;
 use http_body_util::StreamBody;
+use hyper::body::Frame;
 use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use futures::stream::Once;
-use futures::StreamExt;
-use hyper::body::Frame;
 
 pub type ConcreteFuture = Pin<Box<dyn Future<Output = Result<Bytes, Box<dyn StdError + Send + Sync>>> + Send + 'static>>;
 pub type ConcreteEncryptedStream = EncryptedStream<Pin<Box<Once<ConcreteFuture>>>>;
 pub type ByteStreamBody = StreamBody<Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, Box<dyn StdError + Send + Sync>>> + Send + 'static>>>;
 
-pub fn encrypt_text(
-    request_text: &str,
-    encryption_layer: EncryptionLayer,
-) -> ConcreteEncryptedStream {
+pub fn encrypt_text(request_text: &str, encryption_layer: EncryptionLayer) -> ConcreteEncryptedStream {
     let text = request_text.to_string();
 
-    let stream: Once<ConcreteFuture> = futures::stream::once(Box::pin(async move {
-        Ok::<Bytes, Box<dyn StdError + Send + Sync>>(Bytes::from(text))
-    }) as ConcreteFuture);
+    let stream: Once<ConcreteFuture> =
+        futures::stream::once(Box::pin(async move { Ok::<Bytes, Box<dyn StdError + Send + Sync>>(Bytes::from(text)) }) as ConcreteFuture);
 
     EncryptedStream::new(Box::pin(stream), encryption_layer, true)
 }
 
-pub fn to_transformed_body(
-    encrypted_stream: ConcreteEncryptedStream,
-) -> ByteStreamBody {
-    let mapped_stream = encrypted_stream.map(|result| {
-        result
-            .map(hyper::body::Frame::data)
-            .map_err(|enc_err| enc_err)
-    });
+pub fn to_transformed_body(encrypted_stream: ConcreteEncryptedStream) -> ByteStreamBody {
+    let mapped_stream = encrypted_stream.map(|result| result.map(hyper::body::Frame::data).map_err(|enc_err| enc_err));
 
-    StreamBody::new(
-        Box::pin(mapped_stream)
-            as Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, Box<dyn StdError + Send + Sync>>> + Send>>
-    )
+    StreamBody::new(Box::pin(mapped_stream) as Pin<Box<dyn Stream<Item = Result<Frame<Bytes>, Box<dyn StdError + Send + Sync>>> + Send>>)
 }
 
 /// EncryptionLayer provides a simple Caesar cipher style shifting mechanism
@@ -80,7 +67,13 @@ impl EncryptionLayer {
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() {
-                    let base = if c.is_ascii_uppercase() { b'A' } else if c.is_ascii_digit() { b'0' } else { b'a' };
+                    let base = if c.is_ascii_uppercase() {
+                        b'A'
+                    } else if c.is_ascii_digit() {
+                        b'0'
+                    } else {
+                        b'a'
+                    };
                     let range = if c.is_ascii_digit() { 10 } else { 26 };
                     let current = (c as u8 - base) as u8;
                     let shifted = (current + self.shift) % range;
@@ -105,7 +98,13 @@ impl EncryptionLayer {
             .iter()
             .map(|&b| {
                 if b.is_ascii_alphanumeric() {
-                    let base = if b.is_ascii_uppercase() { b'A' } else if b.is_ascii_digit() { b'0' } else { b'a' };
+                    let base = if b.is_ascii_uppercase() {
+                        b'A'
+                    } else if b.is_ascii_digit() {
+                        b'0'
+                    } else {
+                        b'a'
+                    };
                     let range = if b.is_ascii_digit() { 10 } else { 26 };
                     let current = (b - base) as u8;
                     let unshifted = (current + range - self.shift) % range;
@@ -142,12 +141,7 @@ impl<S> EncryptedStream<S> {
     /// - `encryption`: The `EncryptionLayer` for processing the data.
     /// - `encrypting`: A boolean indicating whether to encrypt or decrypt the stream.
     pub fn new(inner: S, encryption: EncryptionLayer, encrypting: bool) -> Self {
-        Self {
-            inner,
-            encryption,
-            buffer: BytesMut::new(),
-            encrypting,
-        }
+        Self { inner, encryption, buffer: BytesMut::new(), encrypting }
     }
 }
 
@@ -169,7 +163,12 @@ where
                 } else {
                     match self.encryption.decrypt_chunk(&data) {
                         Some(decrypted) => Bytes::from(decrypted),
-                        None => return Poll::Ready(Some(Err(Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "Decryption failed"))))),
+                        None => {
+                            return Poll::Ready(Some(Err(Box::new(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "Decryption failed",
+                            )))))
+                        }
                     }
                 };
                 Poll::Ready(Some(Ok(processed)))

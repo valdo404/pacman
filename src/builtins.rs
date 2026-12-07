@@ -45,10 +45,7 @@ impl Resolver for SystemResolver {
                 return *ip;
             }
         }
-        let addrs: Vec<IpAddr> = (key.as_str(), 0)
-            .to_socket_addrs()
-            .map(|it| it.map(|a| a.ip()).collect())
-            .unwrap_or_default();
+        let addrs: Vec<IpAddr> = (key.as_str(), 0).to_socket_addrs().map(|it| it.map(|a| a.ip()).collect()).unwrap_or_default();
         // PAC scripts expect IPv4 dotted quads first.
         let ip = addrs.iter().find(|ip| ip.is_ipv4()).or(addrs.first()).copied();
         if let Ok(mut cache) = self.cache.lock() {
@@ -198,9 +195,7 @@ pub enum Arg {
 /// Splits a trailing `"GMT"` argument and returns the time to compare against.
 fn reference_time<'a>(clock: &dyn Clock, args: &'a [Arg]) -> (DateTime<FixedOffset>, &'a [Arg]) {
     match args.last() {
-        Some(Arg::Str(s)) if s.eq_ignore_ascii_case("GMT") => {
-            (clock.now().with_timezone(&Utc).fixed_offset(), &args[..args.len() - 1])
-        }
+        Some(Arg::Str(s)) if s.eq_ignore_ascii_case("GMT") => (clock.now().with_timezone(&Utc).fixed_offset(), &args[..args.len() - 1]),
         _ => (clock.now(), args),
     }
 }
@@ -215,10 +210,7 @@ fn in_wrapping_range(value: u32, start: u32, end: u32) -> bool {
 }
 
 pub fn weekday_index(day: &str) -> Option<u32> {
-    ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"]
-        .iter()
-        .position(|d| d.eq_ignore_ascii_case(day))
-        .map(|i| i as u32)
+    ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"].iter().position(|d| d.eq_ignore_ascii_case(day)).map(|i| i as u32)
 }
 
 pub fn month_index(month: &str) -> Option<u32> {

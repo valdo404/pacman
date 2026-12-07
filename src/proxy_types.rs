@@ -7,7 +7,7 @@ pub enum ProxyType {
     Socks5 { host: String, port: u16 },
     Socks { host: String, port: u16 },
     Generic { host: String, port: u16 },
-    ProxyFallbackChain(Vec<ProxyType>),  // Compound proxy chain
+    ProxyFallbackChain(Vec<ProxyType>), // Compound proxy chain
 }
 
 impl ProxyType {
@@ -29,7 +29,7 @@ impl ProxyType {
     }
 
     fn from_single_str(proxy_str: &str) -> Option<Self> {
-        let parts: Vec<&str> = proxy_str.trim().split_whitespace().collect();
+        let parts: Vec<&str> = proxy_str.split_whitespace().collect();
 
         match parts.as_slice() {
             // Direct case
@@ -53,13 +53,12 @@ impl ProxyType {
                     "PROXY" => Some(ProxyType::Generic { host, port }),
                     _ => None,
                 }
-            },
+            }
 
             // Anything else is invalid
             _ => None,
         }
     }
-
 }
 
 impl std::fmt::Display for ProxyType {
@@ -72,11 +71,7 @@ impl std::fmt::Display for ProxyType {
             ProxyType::Socks5 { host, port } => format!("SOCKS5 {}:{}", host, port),
             ProxyType::Socks { host, port } => format!("SOCKS {}:{}", host, port),
             ProxyType::Generic { host, port } => format!("PROXY {}:{}", host, port),
-            ProxyType::ProxyFallbackChain(proxies) => proxies
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join("; "),
+            ProxyType::ProxyFallbackChain(proxies) => proxies.iter().map(|p| p.to_string()).collect::<Vec<_>>().join("; "),
         };
         f.write_str(&text)
     }
@@ -89,9 +84,7 @@ fn is_valid_host(host: &str) -> bool {
     }
     !host.is_empty()
         && host.len() <= 253
-        && host
-            .split('.')
-            .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        && host.split('.').all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
 }
 
 #[cfg(test)]
@@ -154,18 +147,9 @@ mod proxy_parsing_tests {
         if let ProxyType::ProxyFallbackChain(chain) = expr {
             assert_eq!(chain.len(), 3);
 
-            assert!(matches!(
-                &chain[0],
-                ProxyType::Generic { .. }
-            ));
-            assert!(matches!(
-                &chain[1],
-                ProxyType::Socks4 { .. }
-            ));
-            assert!(matches!(
-                &chain[2],
-                ProxyType::Https { .. }
-            ));
+            assert!(matches!(&chain[0], ProxyType::Generic { .. }));
+            assert!(matches!(&chain[1], ProxyType::Socks4 { .. }));
+            assert!(matches!(&chain[2], ProxyType::Https { .. }));
         } else {
             panic!("Expected Chain");
         }
@@ -179,17 +163,13 @@ mod proxy_parsing_tests {
     }
 }
 
-
 #[cfg(test)]
 mod to_js_tests {
     use super::*;
 
     #[test]
     fn test_proxy_to_js() {
-        let proxy = ProxyType::Generic {
-            host: "proxy.example.com".to_string(),
-            port: 8080,
-        };
+        let proxy = ProxyType::Generic { host: "proxy.example.com".to_string(), port: 8080 };
         let js = proxy.to_string();
         println!("Generated proxy JS:\n{}", js);
         assert_eq!(js, "PROXY proxy.example.com:8080");
@@ -198,18 +178,11 @@ mod to_js_tests {
     #[test]
     fn test_proxy_chain_to_js() {
         let chain = ProxyType::ProxyFallbackChain(vec![
-            ProxyType::Generic {
-                host: "primary.example.com".to_string(),
-                port: 8080,
-            },
-            ProxyType::Generic {
-                host: "backup.example.com".to_string(),
-                port: 8080,
-            },
+            ProxyType::Generic { host: "primary.example.com".to_string(), port: 8080 },
+            ProxyType::Generic { host: "backup.example.com".to_string(), port: 8080 },
         ]);
         let js = chain.to_string();
         println!("Generated proxy chain JS:\n{}", js);
         assert_eq!(js, "PROXY primary.example.com:8080; PROXY backup.example.com:8080");
     }
-
 }

@@ -17,9 +17,7 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-use oxc_syntax::operator::{
-    AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator,
-};
+use oxc_syntax::operator::{AssignmentOperator, BinaryOperator, LogicalOperator, UnaryOperator, UpdateOperator};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -86,7 +84,7 @@ pub fn compile_with(source: &str, options: &Options) -> Result<Rulebook, Compile
     let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
     if parsed.fatal_error || parsed.diagnostics.has_errors() {
         let errors = parsed.diagnostics.errors().map(|e| {
-            let (line, column) = line_column(source, e.labels.first().map(|l| l.offset() as u32).unwrap_or(0));
+            let (line, column) = line_column(source, e.labels.first().map(|l| l.offset()).unwrap_or(0));
             format!("{line}:{column}: {e}")
         });
         return Err(CompileError::Syntax(errors.collect()));
@@ -282,10 +280,7 @@ impl Flow {
     }
 
     fn is_leaf(&self, kind: Leaf) -> bool {
-        matches!(
-            (self, kind),
-            (Flow::Fall(_), Leaf::Fall) | (Flow::Break(_), Leaf::Break) | (Flow::Continue(_), Leaf::Continue)
-        )
+        matches!((self, kind), (Flow::Fall(_), Leaf::Fall) | (Flow::Break(_), Leaf::Break) | (Flow::Continue(_), Leaf::Continue))
     }
 
     fn count(&self, kind: Leaf) -> usize {
@@ -493,15 +488,11 @@ impl<'a> Compiler<'a> {
         };
         let args = vec![Val::Subject(Subject::Url), Val::Subject(Subject::Host)];
         let (value, _) = self.call(index, depth, args, &state);
-        let node = self.to_node(value);
+        let node = self.build_node(value);
         // Global code that stops on some paths (e.g. depending on myIpAddress()).
         Ok(match flow.reaches(Leaf::Fall).simplify() {
             Condition::Const { value: true } => node,
-            condition => Node::If {
-                condition,
-                then: Box::new(node),
-                otherwise: Box::new(Node::Opaque { js: "global code".into() }),
-            },
+            condition => Node::If { condition, then: Box::new(node), otherwise: Box::new(Node::Opaque { js: "global code".into() }) },
         })
     }
 
@@ -583,11 +574,11 @@ impl<'a> Compiler<'a> {
     }
 
     /// Converts a `FindProxyForURL` result into a decision node.
-    fn to_node(&mut self, value: Val) -> Node {
+    fn build_node(&mut self, value: Val) -> Node {
         match value {
             Val::Undefined | Val::Null => Node::Undecided,
             Val::Choice(c, a, b) => {
-                let (a, b) = (self.to_node(*a), self.to_node(*b));
+                let (a, b) = (self.build_node(*a), self.build_node(*b));
                 Node::If { condition: *c, then: Box::new(a), otherwise: Box::new(b) }
             }
             Val::Unknown(u) => {
@@ -721,19 +712,15 @@ impl<'a> Compiler<'a> {
         }
         match statement {
             Statement::BlockStatement(block) => self.exec_block(&block.body, state),
-            Statement::EmptyStatement(_) | Statement::DebuggerStatement(_) | Statement::FunctionDeclaration(_) => {
-                Flow::Fall(state)
-            }
+            Statement::EmptyStatement(_) | Statement::DebuggerStatement(_) | Statement::FunctionDeclaration(_) => Flow::Fall(state),
             Statement::ExpressionStatement(e) => {
                 self.eval(&e.expression, &mut state);
                 Flow::Fall(state)
             }
-            Statement::VariableDeclaration(declaration) => {
-                match self.declare(declaration, &mut state) {
-                    Ok(()) => Flow::Fall(state),
-                    Err(span) => self.opaque_statement(span, "destructuring declarations are not supported", state),
-                }
-            }
+            Statement::VariableDeclaration(declaration) => match self.declare(declaration, &mut state) {
+                Ok(()) => Flow::Fall(state),
+                Err(span) => self.opaque_statement(span, "destructuring declarations are not supported", state),
+            },
             Statement::IfStatement(s) => {
                 let test = self.eval(&s.test, &mut state);
                 let condition = self.truth(&test);
@@ -1146,9 +1133,7 @@ impl<'a> Compiler<'a> {
         let condition = match operator {
             LogicalOperator::Coalesce => match &left {
                 Val::Undefined | Val::Null => Condition::Const { value: false },
-                v if v.is_const() || matches!(v, Val::Subject(s) if *s != Subject::ResolvedHost) => {
-                    Condition::Const { value: true }
-                }
+                v if v.is_const() || matches!(v, Val::Subject(s) if *s != Subject::ResolvedHost) => Condition::Const { value: true },
                 Val::Subject(Subject::ResolvedHost) => Condition::IsResolvable { subject: Subject::Host },
                 _ => return self.unknown(span, "?? on a value unknown at compile time"),
             },
@@ -1232,7 +1217,11 @@ impl<'a> Compiler<'a> {
             other => other.clone(),
         });
         state.assign(name, new.clone());
-        if u.prefix { new } else { old }
+        if u.prefix {
+            new
+        } else {
+            old
+        }
     }
 
     /// Applies `f` to `values`, splitting on `Choice` values so that `f` only sees plain values.
@@ -1256,8 +1245,14 @@ impl<'a> Compiler<'a> {
             match operator {
                 BinaryOperator::Equality => c.equals(a, b, false, span),
                 BinaryOperator::StrictEquality => c.equals(a, b, true, span),
-                BinaryOperator::Inequality => { let e = c_equals(c, a, b, false, span); c.not_val(e) },
-                BinaryOperator::StrictInequality => { let e = c_equals(c, a, b, true, span); c.not_val(e) },
+                BinaryOperator::Inequality => {
+                    let e = c_equals(c, a, b, false, span);
+                    c.not_val(e)
+                }
+                BinaryOperator::StrictInequality => {
+                    let e = c_equals(c, a, b, true, span);
+                    c.not_val(e)
+                }
                 BinaryOperator::LessThan => c.compare(a, Comparison::Lt, b, span),
                 BinaryOperator::LessEqualThan => c.compare(a, Comparison::Le, b, span),
                 BinaryOperator::GreaterThan => c.compare(a, Comparison::Gt, b, span),
@@ -1328,9 +1323,7 @@ impl<'a> Compiler<'a> {
             },
             (Val::Levels(s), Val::Num(k)) => cond(levels_condition(*s, Comparison::Eq, *k)),
             (Val::Cond(c), Val::Bool(b)) => cond(if *b { c.clone() } else { c.clone().not() }),
-            (Val::Cond(c), Val::Num(n)) if !strict && (*n == 0.0 || *n == 1.0) => {
-                cond(if *n == 1.0 { c.clone() } else { c.clone().not() })
-            }
+            (Val::Cond(c), Val::Num(n)) if !strict && (*n == 0.0 || *n == 1.0) => cond(if *n == 1.0 { c.clone() } else { c.clone().not() }),
             (Val::Cond(_), _) => Val::Bool(false),
             (Val::Unknown(u), _) => self.unknown(span, u.reason.clone()),
             (Val::Array(_) | Val::Object(_) | Val::Function(..) | Val::Builtin(_), Val::Null | Val::Undefined) => Val::Bool(false),
@@ -1472,11 +1465,10 @@ impl<'a> Compiler<'a> {
                 self.effects = true;
             }
             let truth = self.truth(&value);
-            let stop = match (method, &truth) {
-                ("some" | "find" | "findIndex", Condition::Const { value: true }) => true,
-                ("every", Condition::Const { value: false }) => true,
-                _ => false,
-            };
+            let stop = matches!(
+                (method, &truth),
+                ("some" | "find" | "findIndex", Condition::Const { value: true }) | ("every", Condition::Const { value: false })
+            );
             symbolic |= !matches!(truth, Condition::Const { .. });
             results.push((item.clone(), value, truth));
             if stop {
@@ -1646,9 +1638,7 @@ impl<'a> Compiler<'a> {
                 let Some(prefix) = text(1) else { return unknown(self) };
                 match (subject(0), text(0)) {
                     (Some(s), _) => Val::Cond(Condition::InNetEx { subject: s, prefix }),
-                    (None, Some(t)) if t.parse::<std::net::IpAddr>().is_ok() => {
-                        Val::Bool(builtins::is_in_net_ex(&resolver, &t, &prefix))
-                    }
+                    (None, Some(t)) if t.parse::<std::net::IpAddr>().is_ok() => Val::Bool(builtins::is_in_net_ex(&resolver, &t, &prefix)),
                     _ => unknown(self),
                 }
             }
@@ -1684,9 +1674,7 @@ impl<'a> Compiler<'a> {
                 ("indexOf", [needle, ..]) if needle.is_const() => {
                     Val::Num(items.iter().position(|i| const_equals(i, needle, true)).map(|p| p as f64).unwrap_or(-1.0))
                 }
-                ("includes", [needle, ..]) if needle.is_const() => {
-                    Val::Bool(items.iter().any(|i| const_equals(i, needle, true)))
-                }
+                ("includes", [needle, ..]) if needle.is_const() => Val::Bool(items.iter().any(|i| const_equals(i, needle, true))),
                 ("join", _) => {
                     let separator = text(0).unwrap_or_else(|| ",".into());
                     let parts: Option<Vec<String>> = items
@@ -1713,9 +1701,7 @@ impl<'a> Compiler<'a> {
                 }
                 _ => self.unknown(span, format!("array method `{method}` is not supported")),
             },
-            Val::Subject(Subject::ResolvedHost) => {
-                self.unknown(span, format!("`{method}` on dnsResolve(), which may be null"))
-            }
+            Val::Subject(Subject::ResolvedHost) => self.unknown(span, format!("`{method}` on dnsResolve(), which may be null")),
             Val::Subject(subject) => {
                 let s = *subject;
                 match method {
@@ -1891,7 +1877,7 @@ fn substring_range(method: &str, args: &[Val]) -> Option<(usize, Option<usize>)>
             Some(v) if v.is_const() => {
                 let n = to_number(v);
                 let n = if n.is_nan() { 0.0 } else { n.trunc() };
-                (n >= 0.0 && n <= 1e9).then_some(Some(n as usize))
+                (0.0..=1e9).contains(&n).then_some(Some(n as usize))
             }
             _ => None,
         }
@@ -1917,9 +1903,7 @@ fn has_glob(value: &str) -> bool {
 fn substring_equals(subject: Subject, start: usize, end: Option<usize>, value: &str) -> Option<Condition> {
     let n = value.chars().count();
     let skip = "?".repeat(start);
-    let glob = |pattern: String| -> Option<Condition> {
-        (!has_glob(value)).then_some(Condition::Matches { subject, pattern })
-    };
+    let glob = |pattern: String| -> Option<Condition> { (!has_glob(value)).then_some(Condition::Matches { subject, pattern }) };
     // The substring is empty exactly when the subject has at most `start` characters.
     let empty = || -> Condition {
         if start == 0 {
@@ -1983,15 +1967,17 @@ fn length_condition(subject: Subject, comparison: Comparison, k: f64) -> Option<
             Some(Condition::Matches { subject, pattern: "?".repeat(k as usize) })
         }
     };
-    Some(match comparison {
-        Comparison::Ge => at_least(k.ceil())?,
-        Comparison::Gt => at_least(k.floor() + 1.0)?,
-        Comparison::Lt => at_least(k.ceil())?.not(),
-        Comparison::Le => at_least(k.floor() + 1.0)?.not(),
-        Comparison::Eq => exactly(k)?,
-        Comparison::Ne => exactly(k)?.not(),
-    }
-    .simplify())
+    Some(
+        match comparison {
+            Comparison::Ge => at_least(k.ceil())?,
+            Comparison::Gt => at_least(k.floor() + 1.0)?,
+            Comparison::Lt => at_least(k.ceil())?.not(),
+            Comparison::Le => at_least(k.floor() + 1.0)?.not(),
+            Comparison::Eq => exactly(k)?,
+            Comparison::Ne => exactly(k)?.not(),
+        }
+        .simplify(),
+    )
 }
 
 fn describe(value: &Val) -> String {
@@ -2058,7 +2044,11 @@ fn js_number(n: f64) -> String {
     } else {
         let e = point - 1;
         let e = if e >= 0 { format!("+{e}") } else { e.to_string() };
-        if k == 1 { format!("{digits}e{e}") } else { format!("{}.{}e{e}", &digits[..1], &digits[1..]) }
+        if k == 1 {
+            format!("{digits}e{e}")
+        } else {
+            format!("{}.{}e{e}", &digits[..1], &digits[1..])
+        }
     };
     format!("{sign}{body}")
 }

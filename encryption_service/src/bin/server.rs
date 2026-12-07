@@ -6,8 +6,8 @@ use http_body_util::{BodyExt, StreamBody};
 use std::error::Error;
 use std::pin::Pin;
 
-use hyper::body::Incoming;
 use hyper::body::Frame;
+use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response};
@@ -32,19 +32,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
         // Spawn a task to handle the connection
         tokio::task::spawn(async move {
-            if let Err(err) = http1::Builder::new()
-                .serve_connection(io, service_fn(handle_request))
-                .await
-            {
+            if let Err(err) = http1::Builder::new().serve_connection(io, service_fn(handle_request)).await {
                 eprintln!("Error serving connection: {:?}", err);
             }
         });
     }
 }
 
-async fn handle_request(
-    req: Request<Incoming>,
-) -> Result<Response<ByteStreamBody>, Box<dyn Error + Send + Sync>> {
+async fn handle_request(req: Request<Incoming>) -> Result<Response<ByteStreamBody>, Box<dyn Error + Send + Sync>> {
     // Example encryption layer, replace with actual logic
     let encryption_layer = EncryptionLayer::new(3);
 
@@ -55,9 +50,7 @@ async fn handle_request(
 }
 
 fn string_to_byte_stream_body(input: String) -> ByteStreamBody {
-    let stream = stream::once(async move {
-        Ok::<Frame<Bytes>, Box<dyn Error + Send + Sync>>(Frame::data(Bytes::from(input)))
-    });
+    let stream = stream::once(async move { Ok::<Frame<Bytes>, Box<dyn Error + Send + Sync>>(Frame::data(Bytes::from(input))) });
 
     StreamBody::new(Box::pin(stream))
 }
@@ -74,12 +67,13 @@ async fn handle_encrypted_request(
 
     let mut decrypted_body = Vec::new();
     let mut body = body;
-    
+
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
         if let Some(data) = frame.data_ref() {
-            let decrypted = encryption_layer.decrypt_chunk(data)
-                .ok_or_else(|| Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "Decryption failed")) as Box<dyn Error + Send + Sync>)?;
+            let decrypted = encryption_layer.decrypt_chunk(data).ok_or_else(|| {
+                Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, "Decryption failed")) as Box<dyn Error + Send + Sync>
+            })?;
             decrypted_body.extend_from_slice(&decrypted);
         }
     }
@@ -89,7 +83,8 @@ async fn handle_encrypted_request(
     // Encrypt the response body
     let response_text: &'static str = "Hello, this is a secure response!";
     let encrypted_stream = EncryptedStream::new(
-        Box::pin(stream::once(Box::pin(async move { Ok(Bytes::from(response_text)) }) as Pin<Box<dyn Future<Output = Result<Bytes, Box<dyn Error + Send + Sync>>> + Send>>)),
+        Box::pin(stream::once(Box::pin(async move { Ok(Bytes::from(response_text)) })
+            as Pin<Box<dyn Future<Output = Result<Bytes, Box<dyn Error + Send + Sync>>> + Send>>)),
         encryption_layer,
         true, // Encrypt mode
     );

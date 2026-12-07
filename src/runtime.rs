@@ -46,10 +46,7 @@ pub struct Environment {
 
 impl Default for Environment {
     fn default() -> Self {
-        Self {
-            resolver: Arc::new(builtins::SystemResolver::default()),
-            clock: Arc::new(builtins::SystemClock),
-        }
+        Self { resolver: Arc::new(builtins::SystemResolver::default()), clock: Arc::new(builtins::SystemClock) }
     }
 }
 
@@ -88,9 +85,7 @@ impl PacRuntime {
     /// Calls `FindProxyForURL(url, host)` and returns the raw result string.
     pub async fn find_proxy_raw(&self, url: &str, host: &str) -> Result<String, RuntimeError> {
         let (reply, response) = oneshot::channel();
-        self.jobs
-            .send(Job { url: url.to_string(), host: host.to_string(), reply })
-            .map_err(|_| RuntimeError::Unavailable)?;
+        self.jobs.send(Job { url: url.to_string(), host: host.to_string(), reply }).map_err(|_| RuntimeError::Unavailable)?;
         response.await.map_err(|_| RuntimeError::Unavailable)?
     }
 
@@ -152,24 +147,16 @@ fn worker(source: String, env: Environment, receiver: Arc<Mutex<mpsc::Receiver<J
 }
 
 fn call_find_proxy(context: &mut Context, url: &str, host: &str) -> Result<String, RuntimeError> {
-    let function = context
-        .global_object()
-        .get(js_string!("FindProxyForURL"), context)
-        .map_err(|e| RuntimeError::Eval(e.to_string()))?;
+    let function = context.global_object().get(js_string!("FindProxyForURL"), context).map_err(|e| RuntimeError::Eval(e.to_string()))?;
     let Some(function) = function.as_callable() else {
         return Err(RuntimeError::Eval("FindProxyForURL is not a function".into()));
     };
     let args = [JsValue::from(js_string!(url)), JsValue::from(js_string!(host))];
-    let value = function
-        .call(&JsValue::undefined(), &args, context)
-        .map_err(|e| RuntimeError::Eval(e.to_string()))?;
+    let value = function.call(&JsValue::undefined(), &args, context).map_err(|e| RuntimeError::Eval(e.to_string()))?;
     if value.is_undefined() || value.is_null() {
         return Ok(String::new());
     }
-    value
-        .to_string(context)
-        .map(|s| s.to_std_string_escaped())
-        .map_err(|e| RuntimeError::Eval(e.to_string()))
+    value.to_string(context).map(|s| s.to_std_string_escaped()).map_err(|e| RuntimeError::Eval(e.to_string()))
 }
 
 /// Legacy functions that browsers provide and boa does not (ECMAScript Annex B).
@@ -196,12 +183,8 @@ fn new_context(source: &str, env: Environment) -> Result<Context, RuntimeError> 
     context.runtime_limits_mut().set_recursion_limit(512);
     context.insert_data(env);
     register_builtins(&mut context).map_err(|e| RuntimeError::Load(e.to_string()))?;
-    context
-        .eval(Source::from_bytes(PRELUDE.as_bytes()))
-        .map_err(|e| RuntimeError::Load(format!("prelude: {e}")))?;
-    context
-        .eval(Source::from_bytes(source.as_bytes()))
-        .map_err(|e| RuntimeError::Load(e.to_string()))?;
+    context.eval(Source::from_bytes(PRELUDE.as_bytes())).map_err(|e| RuntimeError::Load(format!("prelude: {e}")))?;
+    context.eval(Source::from_bytes(source.as_bytes())).map_err(|e| RuntimeError::Load(e.to_string()))?;
     Ok(context)
 }
 
@@ -215,13 +198,15 @@ fn str_arg(args: &[JsValue], index: usize, context: &mut Context) -> JsResult<St
 
 fn time_args(args: &[JsValue], context: &mut Context) -> JsResult<Vec<Arg>> {
     args.iter()
-        .map(|v| {
-            if let Some(n) = v.as_number() {
-                Ok(Arg::Num(n as i64))
-            } else {
-                Ok(Arg::Str(v.to_string(context)?.to_std_string_escaped()))
-            }
-        })
+        .map(
+            |v| {
+                if let Some(n) = v.as_number() {
+                    Ok(Arg::Num(n as i64))
+                } else {
+                    Ok(Arg::Str(v.to_string(context)?.to_std_string_escaped()))
+                }
+            },
+        )
         .collect()
 }
 
@@ -235,9 +220,7 @@ fn register_builtins(context: &mut Context) -> JsResult<()> {
     let functions: &[(&str, usize, Native)] = &[
         ("isPlainHostName", 1, |_, a, c| Ok(builtins::is_plain_host_name(&str_arg(a, 0, c)?).into())),
         ("dnsDomainIs", 2, |_, a, c| Ok(builtins::dns_domain_is(&str_arg(a, 0, c)?, &str_arg(a, 1, c)?).into())),
-        ("localHostOrDomainIs", 2, |_, a, c| {
-            Ok(builtins::local_host_or_domain_is(&str_arg(a, 0, c)?, &str_arg(a, 1, c)?).into())
-        }),
+        ("localHostOrDomainIs", 2, |_, a, c| Ok(builtins::local_host_or_domain_is(&str_arg(a, 0, c)?, &str_arg(a, 1, c)?).into())),
         ("isResolvable", 1, |_, a, c| Ok(builtins::is_resolvable(env(c).resolver.as_ref(), &str_arg(a, 0, c)?).into())),
         ("isResolvableEx", 1, |_, a, c| Ok(builtins::is_resolvable(env(c).resolver.as_ref(), &str_arg(a, 0, c)?).into())),
         ("isInNet", 3, |_, a, c| {
@@ -307,10 +290,7 @@ mod tests {
         resolver.hosts.insert("www.example.com".into(), "93.184.216.34".parse().unwrap());
         resolver.my_ip = Some("172.30.0.12".parse().unwrap());
         let tz = FixedOffset::east_opt(0).unwrap();
-        Environment {
-            resolver: Arc::new(resolver),
-            clock: Arc::new(FixedClock(tz.with_ymd_and_hms(2024, 1, 1, 10, 0, 0).unwrap())),
-        }
+        Environment { resolver: Arc::new(resolver), clock: Arc::new(FixedClock(tz.with_ymd_and_hms(2024, 1, 1, 10, 0, 0).unwrap())) }
     }
 
     fn example(name: &str) -> String {
@@ -339,10 +319,7 @@ mod tests {
         // plain host names are sent direct
         assert_eq!(find_proxy_once(&pac, env.clone(), "http://intranet/", "intranet").unwrap(), "DIRECT");
         // the client is in 172.30.0.0/24, which has a dedicated proxy
-        assert_eq!(
-            find_proxy_once(&pac, env, "http://www.example.com/", "www.example.com").unwrap(),
-            "PROXY 172.30.0.1:8080"
-        );
+        assert_eq!(find_proxy_once(&pac, env, "http://www.example.com/", "www.example.com").unwrap(), "PROXY 172.30.0.1:8080");
     }
 
     #[test]
@@ -356,10 +333,7 @@ mod tests {
     fn errors() {
         assert!(matches!(find_proxy_once("function (", test_env(), "", ""), Err(RuntimeError::Load(_))));
         assert!(matches!(find_proxy_once("var x = 1;", test_env(), "", ""), Err(RuntimeError::Eval(_))));
-        assert!(matches!(
-            find_proxy_once("function FindProxyForURL() { throw 'boom'; }", test_env(), "", ""),
-            Err(RuntimeError::Eval(_))
-        ));
+        assert!(matches!(find_proxy_once("function FindProxyForURL() { throw 'boom'; }", test_env(), "", ""), Err(RuntimeError::Eval(_))));
         assert!(matches!(
             find_proxy_once("function FindProxyForURL() { while (true) {} }", test_env(), "", ""),
             Err(RuntimeError::Eval(_))
@@ -382,11 +356,7 @@ mod tests {
         }
         for handle in handles {
             let (i, decision) = handle.await.unwrap();
-            let expected = if i % 2 == 0 {
-                ProxyType::Direct
-            } else {
-                ProxyType::Generic { host: "p.example".into(), port: 3128 }
-            };
+            let expected = if i % 2 == 0 { ProxyType::Direct } else { ProxyType::Generic { host: "p.example".into(), port: 3128 } };
             assert_eq!(decision, vec![expected]);
         }
     }

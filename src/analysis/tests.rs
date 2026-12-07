@@ -53,9 +53,9 @@ fn resolver() -> StaticResolver {
 fn clocks() -> Vec<FixedClock> {
     let tz = FixedOffset::east_opt(3600).unwrap();
     vec![
-        FixedClock(tz.with_ymd_and_hms(2024, 1, 8, 10, 30, 0).unwrap()),  // Monday morning
+        FixedClock(tz.with_ymd_and_hms(2024, 1, 8, 10, 30, 0).unwrap()), // Monday morning
         FixedClock(tz.with_ymd_and_hms(2024, 6, 15, 23, 45, 0).unwrap()), // Saturday night
-        FixedClock(tz.with_ymd_and_hms(2024, 12, 25, 7, 0, 0).unwrap()),  // Wednesday, Christmas
+        FixedClock(tz.with_ymd_and_hms(2024, 12, 25, 7, 0, 0).unwrap()), // Wednesday, Christmas
     ]
 }
 
@@ -65,7 +65,13 @@ fn runtime_routes(script: &mut runtime::Script, url: &str, host: &str) -> Option
     Some(proxies.iter().flat_map(Route::from_proxy_type).collect())
 }
 
-fn tree_routes(book: &Rulebook, url: &str, host: &str, resolver: &StaticResolver, clock: &dyn Clock) -> Result<Option<Vec<Route>>, Indeterminate> {
+fn tree_routes(
+    book: &Rulebook,
+    url: &str,
+    host: &str,
+    resolver: &StaticResolver,
+    clock: &dyn Clock,
+) -> Result<Option<Vec<Route>>, Indeterminate> {
     let ctx = Context { url, host, resolver, clock };
     Ok(book.decision.evaluate(&ctx)?.routes())
 }
@@ -96,7 +102,8 @@ fn differential_book(source: &str, book: &Rulebook) -> Report {
                         Ok(tree) => {
                             let js = runtime_routes(&mut script, &url, host);
                             assert_eq!(
-                                tree, js,
+                                tree,
+                                js,
                                 "disagreement for {url} at {now}\nscript:\n{source}\nrulebook:\n{}",
                                 book.decision.pretty()
                             );
@@ -246,17 +253,50 @@ fn string_operations() {
         r#"`${host}` == "github.com""#,
         r#"dnsResolve(host).length > 3"#,
         // truthiness of request dependent values
-        "url", "host.toLowerCase()", "myIpAddress()", "dnsResolve(host)", "host.length", "url.indexOf('x')",
-        "url.indexOf('')", "dnsDomainLevels(host)", "url.substring(3)", "url.substring(30)", "host.substring(2, 2)",
+        "url",
+        "host.toLowerCase()",
+        "myIpAddress()",
+        "dnsResolve(host)",
+        "host.length",
+        "url.indexOf('x')",
+        "url.indexOf('')",
+        "dnsDomainLevels(host)",
+        "url.substring(3)",
+        "url.substring(30)",
+        "host.substring(2, 2)",
         // comparisons with constants of other types
-        "dnsResolve(host) == null", "dnsResolve(host) === null", "dnsResolve(host) == undefined", "dnsResolve(host) != '10.0.0.5'",
-        "isPlainHostName(host) == 1", "isPlainHostName(host) == 0", "(host == 'intranet') == 'x'", "(host == 'intranet') === true",
-        "host == null", "url.substring(0, 4) == undefined", "[] == null", "host.length != 9", "host.length < 9.5",
-        "host.length >= 10.2", "host.length == 7.5", "host.length === NaN", "url.indexOf('/') > 0", "url.indexOf('/') < 0",
-        "url.indexOf('//') != 0.5", "dnsDomainLevels(host) < 1.5", "dnsDomainLevels(host) > 0.5", "dnsDomainLevels(host) == 0.5",
-        "dnsDomainLevels(host) != NaN", "2 > dnsDomainLevels(host)", "-1 == url.indexOf('admin')", "url.charAt(0) == 'h'",
-        "url.substring(0, 0) == ''", "url.substring(0, 4) == 'ftp:/'", "host.substring(0) == 'intranet'",
-        "url.slice(0, 5) == 'http:'", "url.substr(0) == url", "(isPlainHostName(host) ? 1 : 2) > 1",
+        "dnsResolve(host) == null",
+        "dnsResolve(host) === null",
+        "dnsResolve(host) == undefined",
+        "dnsResolve(host) != '10.0.0.5'",
+        "isPlainHostName(host) == 1",
+        "isPlainHostName(host) == 0",
+        "(host == 'intranet') == 'x'",
+        "(host == 'intranet') === true",
+        "host == null",
+        "url.substring(0, 4) == undefined",
+        "[] == null",
+        "host.length != 9",
+        "host.length < 9.5",
+        "host.length >= 10.2",
+        "host.length == 7.5",
+        "host.length === NaN",
+        "url.indexOf('/') > 0",
+        "url.indexOf('/') < 0",
+        "url.indexOf('//') != 0.5",
+        "dnsDomainLevels(host) < 1.5",
+        "dnsDomainLevels(host) > 0.5",
+        "dnsDomainLevels(host) == 0.5",
+        "dnsDomainLevels(host) != NaN",
+        "2 > dnsDomainLevels(host)",
+        "-1 == url.indexOf('admin')",
+        "url.charAt(0) == 'h'",
+        "url.substring(0, 0) == ''",
+        "url.substring(0, 4) == 'ftp:/'",
+        "host.substring(0) == 'intranet'",
+        "url.slice(0, 5) == 'http:'",
+        "url.substr(0) == url",
+        "(isPlainHostName(host) ? 1 : 2) > 1",
         "typeof (isPlainHostName(host) ? 'a' : 'b') == 'string'",
     ] {
         differential(&fpu(&format!(r#"if ({cond}) return "PROXY yes:1"; return "DIRECT";"#)));
@@ -456,8 +496,7 @@ fn global_code_depending_on_the_environment() {
 
 #[test]
 fn switch_statements() {
-    assert_static(&fpu(
-        r#"
+    assert_static(&fpu(r#"
         switch (host) {
             case "intranet": return "DIRECT";
             case "localhost":
@@ -472,19 +511,16 @@ fn switch_statements() {
                 // fall through
             default:
                 return "PROXY plain:80";
-        }"#,
-    ));
+        }"#));
     // default in the middle
-    assert_static(&fpu(
-        r#"
+    assert_static(&fpu(r#"
         var r = "";
         switch (dnsDomainLevels(host)) {
             case 0: r = "DIRECT"; break;
             default: r = "PROXY many:1"; break;
             case 1: r = "PROXY one:1";
         }
-        return r;"#,
-    ));
+        return r;"#));
 }
 
 #[test]
@@ -531,7 +567,9 @@ fn unknown_side_effects_are_never_ignored() {
         differential_book(&source, &book);
     }
     // global code with unknown effects: the whole decision is opaque
-    let book = compile(r#"var p = "DIRECT"; [0].sort(function () { p = "PROXY x:1"; }); function FindProxyForURL(url, host) { return p; }"#).unwrap();
+    let book =
+        compile(r#"var p = "DIRECT"; [0].sort(function () { p = "PROXY x:1"; }); function FindProxyForURL(url, host) { return p; }"#)
+            .unwrap();
     assert!(matches!(book.decision, Node::Opaque { .. }), "{}", book.decision.pretty());
 }
 
@@ -639,15 +677,13 @@ fn unreachable_code_and_early_returns() {
     assert_static(&fpu(r#"return "DIRECT"; return "PROXY never:1";"#));
     assert_static(&fpu(r#"if (true) return "PROXY a:1"; else return "PROXY b:2";"#));
     assert_static(&fpu(r#"if (0) { return "PROXY a:1"; } return "DIRECT";"#));
-    assert_static(&fpu(
-        r#"
+    assert_static(&fpu(r#"
         if (isPlainHostName(host)) {
             if (host == "intranet") return "PROXY i:1";
         } else if (dnsDomainIs(host, ".com")) {
             return "PROXY c:1";
         }
-        return "DIRECT";"#,
-    ));
+        return "DIRECT";"#));
 }
 
 #[test]
@@ -925,34 +961,145 @@ fn evaluated(expression: &str) -> String {
 fn constant_folding_matches_javascript() {
     let expressions = [
         // numbers and conversions
-        "1 + 2", "'3' * '4'", "10 / 4", "10 % 3", "7 - '2'", "-'5'", "+''", "+' 12 '", "+'0x1F'", "+'1e3'", "+'abc'",
-        "1 / 0", "-1 / 0", "0 / 0", "true + 1", "null + 1", "undefined + 1", "[] + 1", "[1, 2] + ''", "[1, [2, 3]] + ''",
-        "({}) + ''", "1.5 + ''", "0.1 + 0.2", "1e21", "1e-7", "123456789012", "-0", "-1.5", "2e-3", "1.25e+30", "Infinity",
-        "NaN", "-'-3'", "+true", "+null", "+undefined", "+[]", "+'  '",
+        "1 + 2",
+        "'3' * '4'",
+        "10 / 4",
+        "10 % 3",
+        "7 - '2'",
+        "-'5'",
+        "+''",
+        "+' 12 '",
+        "+'0x1F'",
+        "+'1e3'",
+        "+'abc'",
+        "1 / 0",
+        "-1 / 0",
+        "0 / 0",
+        "true + 1",
+        "null + 1",
+        "undefined + 1",
+        "[] + 1",
+        "[1, 2] + ''",
+        "[1, [2, 3]] + ''",
+        "({}) + ''",
+        "1.5 + ''",
+        "0.1 + 0.2",
+        "1e21",
+        "1e-7",
+        "123456789012",
+        "-0",
+        "-1.5",
+        "2e-3",
+        "1.25e+30",
+        "Infinity",
+        "NaN",
+        "-'-3'",
+        "+true",
+        "+null",
+        "+undefined",
+        "+[]",
+        "+'  '",
         // equality and comparisons
-        "null == undefined", "null === undefined", "1 == '1'", "1 === '1'", "0 == ''", "'a' < 'b'", "'B' < 'a'",
-        "2 < '10'", "'2' < '10'", "NaN < 1", "1 <= 1", "null >= 0", "true == 1", "NaN == NaN", "'1' != 1", "'1' !== 1",
-        "null == 0", "undefined == false", "'' == false", "3 > 2 > 1",
+        "null == undefined",
+        "null === undefined",
+        "1 == '1'",
+        "1 === '1'",
+        "0 == ''",
+        "'a' < 'b'",
+        "'B' < 'a'",
+        "2 < '10'",
+        "'2' < '10'",
+        "NaN < 1",
+        "1 <= 1",
+        "null >= 0",
+        "true == 1",
+        "NaN == NaN",
+        "'1' != 1",
+        "'1' !== 1",
+        "null == 0",
+        "undefined == false",
+        "'' == false",
+        "3 > 2 > 1",
         // operators
-        "(1, 2, 3)", "1 ? 'a' : 'b'", "0 || 'x'", "'' && 'y'", "null ?? 'z'", "0 ?? 'z'", "!0", "!''", "!'a'", "!!NaN",
-        "void 0", "typeof 1", "typeof 'a'", "typeof null", "typeof undefined", "typeof []", "typeof {}",
-        "typeof function () {}", "typeof isPlainHostName", "typeof notDefined", "typeof host", "typeof url.length",
-        "typeof (host == 'a')", "typeof (host ? 1 : 2)", "`a${1 + 1}b`", "`${[1, 2]}`",
+        "(1, 2, 3)",
+        "1 ? 'a' : 'b'",
+        "0 || 'x'",
+        "'' && 'y'",
+        "null ?? 'z'",
+        "0 ?? 'z'",
+        "!0",
+        "!''",
+        "!'a'",
+        "!!NaN",
+        "void 0",
+        "typeof 1",
+        "typeof 'a'",
+        "typeof null",
+        "typeof undefined",
+        "typeof []",
+        "typeof {}",
+        "typeof function () {}",
+        "typeof isPlainHostName",
+        "typeof notDefined",
+        "typeof host",
+        "typeof url.length",
+        "typeof (host == 'a')",
+        "typeof (host ? 1 : 2)",
+        "`a${1 + 1}b`",
+        "`${[1, 2]}`",
         // arrays and objects
-        "[null, undefined, 3].join('-')", "[1, 2, 3].indexOf(2)", "[1, 2].includes(3)", "[1].concat([2, 3], 4).join()",
-        "'abc'.length", "'abc'[1]", "'abc'[5]", "[1, 2, 3][1]", "[1, 2, 3].length", "[1, , 3].length",
-        "({ a: 1, 'b': 2, 3: 'c' })[3]", "({ a: { b: 'deep' } }).a.b", "({ a: 1 }).zz",
+        "[null, undefined, 3].join('-')",
+        "[1, 2, 3].indexOf(2)",
+        "[1, 2].includes(3)",
+        "[1].concat([2, 3], 4).join()",
+        "'abc'.length",
+        "'abc'[1]",
+        "'abc'[5]",
+        "[1, 2, 3][1]",
+        "[1, 2, 3].length",
+        "[1, , 3].length",
+        "({ a: 1, 'b': 2, 3: 'c' })[3]",
+        "({ a: { b: 'deep' } }).a.b",
+        "({ a: 1 }).zz",
         // strings
-        "'  a b '.trim()", "'ABC'.toLowerCase()", "'abc'.toUpperCase()", "'hello'.indexOf('l')", "'hello'.indexOf('l', 3)",
-        "'hello'.lastIndexOf('l')", "'hello'.charAt(1)", "'hello'.charAt(9)", "'hello'.substring(3, 1)",
-        "'hello'.substring(-2)", "'hello'.substring(2)", "'hello'.slice(-3)", "'hello'.slice(1, -1)", "'hello'.slice(3, 1)",
-        "'hello'.substr(-3, 2)", "'hello'.substr(1)", "'hello'.substr(1, 0)", "'a,b,,c'.split(',')", "'abc'.split('')",
-        "'abc'.split()", "'a-b-c'.replace('-', '+')", "'ab'.concat('cd', 1)", "'abc'.startsWith('ab')",
-        "'abc'.endsWith('bc')", "'abc'.includes('d')", "'x'.toString()",
+        "'  a b '.trim()",
+        "'ABC'.toLowerCase()",
+        "'abc'.toUpperCase()",
+        "'hello'.indexOf('l')",
+        "'hello'.indexOf('l', 3)",
+        "'hello'.lastIndexOf('l')",
+        "'hello'.charAt(1)",
+        "'hello'.charAt(9)",
+        "'hello'.substring(3, 1)",
+        "'hello'.substring(-2)",
+        "'hello'.substring(2)",
+        "'hello'.slice(-3)",
+        "'hello'.slice(1, -1)",
+        "'hello'.slice(3, 1)",
+        "'hello'.substr(-3, 2)",
+        "'hello'.substr(1)",
+        "'hello'.substr(1, 0)",
+        "'a,b,,c'.split(',')",
+        "'abc'.split('')",
+        "'abc'.split()",
+        "'a-b-c'.replace('-', '+')",
+        "'ab'.concat('cd', 1)",
+        "'abc'.startsWith('ab')",
+        "'abc'.endsWith('bc')",
+        "'abc'.includes('d')",
+        "'x'.toString()",
         // PAC functions on constants
-        "convert_addr('10.0.0.1')", "isPlainHostName('a.b')", "dnsDomainLevels('a.b.c')", "dnsDomainIs('a.b.com', '.b.com')",
-        "localHostOrDomainIs('www', 'www.x.com')", "shExpMatch('abc', 'a*')", "isInNet('10.1.2.3', '10.0.0.0', '255.0.0.0')",
-        "isInNetEx('10.1.2.3', '10.0.0.0/8')", "isResolvable('1.2.3.4')", "dnsResolve('1.2.3.4')", "alert('x')",
+        "convert_addr('10.0.0.1')",
+        "isPlainHostName('a.b')",
+        "dnsDomainLevels('a.b.c')",
+        "dnsDomainIs('a.b.com', '.b.com')",
+        "localHostOrDomainIs('www', 'www.x.com')",
+        "shExpMatch('abc', 'a*')",
+        "isInNet('10.1.2.3', '10.0.0.0', '255.0.0.0')",
+        "isInNetEx('10.1.2.3', '10.0.0.0/8')",
+        "isResolvable('1.2.3.4')",
+        "dnsResolve('1.2.3.4')",
+        "alert('x')",
         // functions, scopes and statements
         "(function () { var a = 1; a += 2; a -= 1; a *= 3; a /= 2; a %= 2; return a; })()",
         "(function (a, b) { return b; })(1)",
@@ -969,8 +1116,11 @@ fn constant_folding_matches_javascript() {
         "(function () { var n = 0; while (true) { if (++n > 4) break; } return n; })()",
         "(function () { var t = 0; for (var i = 0; i < 4; i++) { if (i % 2) continue; t += i; } return t; })()",
         "[3, 1, 2].map(function (x) { return x * 2; }).join(':')",
-        "[1, 2, 3].filter((x) => x > 1).length", "[1, 2, 3].some((x) => x > 2)", "[1, 2, 3].every((x) => x > 2)",
-        "[1, 2, 3].find((x) => x > 1)", "[1, 2, 3].findIndex((x) => x > 5)",
+        "[1, 2, 3].filter((x) => x > 1).length",
+        "[1, 2, 3].some((x) => x > 2)",
+        "[1, 2, 3].every((x) => x > 2)",
+        "[1, 2, 3].find((x) => x > 1)",
+        "[1, 2, 3].findIndex((x) => x > 5)",
         "(function () { var r = []; [1, 2].forEach(function (x, i, all) { r = r.concat([x + i + all.length]); }); return r; })()",
     ];
     let mut opaque = Vec::new();

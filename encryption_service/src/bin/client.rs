@@ -1,4 +1,4 @@
-use encryption::{encrypt_text, to_transformed_body, EncryptedStream, EncryptionLayer, ByteStreamBody};
+use encryption::{encrypt_text, to_transformed_body, ByteStreamBody, EncryptedStream, EncryptionLayer};
 use http::{Method, Request, Response};
 use http_body_util::BodyExt;
 
@@ -15,9 +15,8 @@ use std::error::Error;
 #[tokio::main]
 async fn main() {
     let encryption_layer: EncryptionLayer = EncryptionLayer::new(3);
-        let client: Client<HttpConnector, ByteStreamBody> =
-        Client::builder(TokioExecutor::new())
-            .build::<_, ByteStreamBody>(HttpConnector::new());
+    let client: Client<HttpConnector, ByteStreamBody> =
+        Client::builder(TokioExecutor::new()).build::<_, ByteStreamBody>(HttpConnector::new());
 
     let request_text: &str = "This is a secure request but a bit different !";
 
@@ -61,9 +60,7 @@ async fn process_response(encryption_layer: EncryptionLayer, resp: Response<hype
     println!("Response received, decrypting...");
 
     let (_, body) = resp.into_parts();
-    let stream = body
-        .into_data_stream()
-        .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>);
+    let stream = body.into_data_stream().map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>);
 
     let decrypted_stream = EncryptedStream::new(
         Box::pin(stream),
@@ -81,8 +78,5 @@ async fn process_response(encryption_layer: EncryptionLayer, resp: Response<hype
         }
     }
 
-    println!(
-        "Decrypted Response: {:?}",
-        String::from_utf8_lossy(&decrypted_response_body)
-    );
+    println!("Decrypted Response: {:?}", String::from_utf8_lossy(&decrypted_response_body));
 }

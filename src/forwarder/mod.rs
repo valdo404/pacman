@@ -38,7 +38,6 @@ impl RoutingForwarder {
     pub fn new(router: Router, connector: Arc<Connector>) -> Self {
         Self { router, connector }
     }
-
 }
 
 /// Target of a request: scheme, host and port.
@@ -56,7 +55,9 @@ pub fn target(uri: &Uri) -> Option<(String, String, u16)> {
 /// The URL handed to `FindProxyForURL`. As browsers do, only the origin of `https` URLs is exposed.
 pub fn pac_url(uri: &Uri) -> String {
     match uri.scheme_str() {
-        Some("https") | Some("wss") => format!("{}://{}/", uri.scheme_str().unwrap_or("https"), uri.authority().map(|a| a.as_str()).unwrap_or("")),
+        Some("https") | Some("wss") => {
+            format!("{}://{}/", uri.scheme_str().unwrap_or("https"), uri.authority().map(|a| a.as_str()).unwrap_or(""))
+        }
         _ => uri.to_string(),
     }
 }

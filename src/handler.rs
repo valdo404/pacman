@@ -79,12 +79,8 @@ async fn handle_connect(req: Request<Incoming>, state: Arc<State>) -> Response<B
 
 /// Requests addressed to pacman itself.
 async fn handle_local(req: Request<Incoming>, state: &State) -> Response<Body> {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|h| h.to_str().ok())
-        .map(str::to_string)
-        .unwrap_or_else(|| state.advertised.clone());
+    let host =
+        req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).map(str::to_string).unwrap_or_else(|| state.advertised.clone());
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/health") => text(StatusCode::OK, "OK"),
         (&Method::GET, "/proxy.pac" | "/wpad.dat") => full(
@@ -99,16 +95,12 @@ async fn handle_local(req: Request<Incoming>, state: &State) -> Response<Body> {
         (&Method::GET, "/rules") => match &state.rules {
             Some(rules) => match rules() {
                 Ok(json) => full(StatusCode::OK, "application/json", json),
-                Err(e) => text(StatusCode::UNPROCESSABLE_ENTITY, &format!("cannot compile the PAC script: {e}")),
+                Err(e) => text(StatusCode::UNPROCESSABLE_ENTITY, format!("cannot compile the PAC script: {e}")),
             },
             None => text(StatusCode::NOT_FOUND, "no PAC script loaded"),
         },
         (&Method::GET, "/decision") => {
-            let url = req
-                .uri()
-                .query()
-                .and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("url=")))
-                .map(percent_decode);
+            let url = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("url="))).map(percent_decode);
             match url.as_deref().map(str::parse::<Uri>) {
                 Some(Ok(url)) if url.host().is_some() => {
                     let decision = state.forwarder.decide(&url).await;
@@ -129,14 +121,16 @@ fn percent_decode(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
-            b'%' if i + 2 < bytes.len() => match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
-                Some(b) => {
-                    out.push(b);
-                    i += 3;
-                    continue;
+            b'%' if i + 2 < bytes.len() => {
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
+                        out.push(b);
+                        i += 3;
+                        continue;
+                    }
+                    None => out.push(b'%'),
                 }
-                None => out.push(b'%'),
-            },
+            }
             b'+' => out.push(b' '),
             b => out.push(b),
         }
