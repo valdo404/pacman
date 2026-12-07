@@ -1,35 +1,22 @@
-FROM rust:latest as builder
+FROM rust:1.97-bookworm AS builder
 
 WORKDIR /usr/src/pacman
-
-# Copy the entire workspace first
 COPY . .
-
-# Build only the pacman binary
-RUN cargo build --release --package pacman
+RUN cargo build --release --locked --package pacman
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && \
-    apt-get install -y \
-    ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home pacman
 
-WORKDIR /usr/local/bin
+COPY --from=builder /usr/src/pacman/target/release/pacman /usr/local/bin/pacman
 
-# Copy the binary from builder
-COPY --from=builder /usr/src/pacman/target/release/pacman .
+USER pacman
+EXPOSE 8080
 
-# Create directory for TLS certificates
-RUN mkdir -p /etc/pacman/certs
-
-# Copy TLS certificates (these should be mounted at runtime)
-COPY certs/server.crt /etc/pacman/certs/
-COPY certs/server.key /etc/pacman/certs/
-
-# Expose HTTP and HTTPS ports
-EXPOSE 8080 8443
-
-# Set default command with certificate paths
+# Mount a PAC script or a rulebook and add for instance `--pac /etc/pacman/proxy.pac`;
+# for a TLS listener, mount a certificate and add `--tls-listen 0.0.0.0:8443 --cert ... --key ...`.
 ENTRYPOINT ["pacman"]
-CMD ["--cert", "/etc/pacman/certs/server.crt", "--key", "/etc/pacman/certs/server.key", "--http-addr", "0.0.0.0:8080", "--https-addr", "0.0.0.0:8443"]
+CMD ["serve", "--listen", "0.0.0.0:8080"]

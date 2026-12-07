@@ -1,4 +1,4 @@
-FROM rust:1.84 AS builder
+FROM rust:1.97-bookworm AS builder
 
 WORKDIR /usr/src/pacman
 
