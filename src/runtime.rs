@@ -113,10 +113,21 @@ pub fn parse_result(raw: &str) -> Result<Vec<ProxyType>, RuntimeError> {
     }
 }
 
-/// Evaluates a script once, without a worker pool (CLI usage).
-pub fn find_proxy_once(source: &str, env: Environment, url: &str, host: &str) -> Result<String, RuntimeError> {
-    let mut context = new_context(source, env)?;
-    call_find_proxy(&mut context, url, host)
+/// A loaded script bound to one JavaScript context, for synchronous callers.
+///
+/// Globals persist between calls, as in browsers.
+pub struct Script {
+    context: Context,
+}
+
+impl Script {
+    pub fn new(source: &str, env: Environment) -> Result<Self, RuntimeError> {
+        Ok(Self { context: new_context(source, env)? })
+    }
+
+    pub fn find_proxy_raw(&mut self, url: &str, host: &str) -> Result<String, RuntimeError> {
+        call_find_proxy(&mut self.context, url, host)
+    }
 }
 
 fn worker(source: String, env: Environment, receiver: Arc<Mutex<mpsc::Receiver<Job>>>) {
@@ -161,12 +172,33 @@ fn call_find_proxy(context: &mut Context, url: &str, host: &str) -> Result<Strin
         .map_err(|e| RuntimeError::Eval(e.to_string()))
 }
 
+/// Legacy functions that browsers provide and boa does not (ECMAScript Annex B).
+const PRELUDE: &str = r#"
+if (typeof String.prototype.substr !== "function") {
+    Object.defineProperty(String.prototype, "substr", {
+        value: function (start, length) {
+            var size = String(this).length;
+            start = Math.trunc(+start) || 0;
+            if (start < 0) start = Math.max(size + start, 0);
+            length = length === undefined ? size - start : Math.trunc(+length) || 0;
+            if (length <= 0 || start >= size) return "";
+            return String(this).substring(start, Math.min(start + length, size));
+        },
+        writable: true,
+        configurable: true,
+    });
+}
+"#;
+
 fn new_context(source: &str, env: Environment) -> Result<Context, RuntimeError> {
     let mut context = Context::default();
     context.runtime_limits_mut().set_loop_iteration_limit(1_000_000);
     context.runtime_limits_mut().set_recursion_limit(512);
     context.insert_data(env);
     register_builtins(&mut context).map_err(|e| RuntimeError::Load(e.to_string()))?;
+    context
+        .eval(Source::from_bytes(PRELUDE.as_bytes()))
+        .map_err(|e| RuntimeError::Load(format!("prelude: {e}")))?;
     context
         .eval(Source::from_bytes(source.as_bytes()))
         .map_err(|e| RuntimeError::Load(e.to_string()))?;
@@ -214,7 +246,7 @@ fn register_builtins(context: &mut Context) -> JsResult<()> {
         }),
         ("isInNetEx", 2, |_, a, c| {
             let (host, prefix) = (str_arg(a, 0, c)?, str_arg(a, 1, c)?);
-            Ok(is_in_net_ex(env(c).resolver.as_ref(), &host, &prefix).into())
+            Ok(builtins::is_in_net_ex(env(c).resolver.as_ref(), &host, &prefix).into())
         }),
         ("dnsResolve", 1, |_, a, c| {
             Ok(match builtins::dns_resolve(env(c).resolver.as_ref(), &str_arg(a, 0, c)?) {
@@ -259,28 +291,15 @@ fn register_builtins(context: &mut Context) -> JsResult<()> {
     Ok(())
 }
 
-/// `isInNetEx(host, "10.0.0.0/8")`: CIDR membership, IPv4 or IPv6.
-fn is_in_net_ex(resolver: &dyn Resolver, host: &str, prefix: &str) -> bool {
-    let Some((net, bits)) = prefix.split_once('/') else { return false };
-    let (Ok(net), Ok(bits)) = (net.parse::<IpAddr>(), bits.parse::<u32>()) else { return false };
-    match (resolver.resolve(host), net) {
-        (Some(IpAddr::V4(ip)), IpAddr::V4(net)) if bits <= 32 => {
-            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
-            u32::from(ip) & mask == u32::from(net) & mask
-        }
-        (Some(IpAddr::V6(ip)), IpAddr::V6(net)) if bits <= 128 => {
-            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
-            u128::from(ip) & mask == u128::from(net) & mask
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::builtins::{FixedClock, StaticResolver};
     use chrono::{FixedOffset, TimeZone};
+
+    fn find_proxy_once(source: &str, env: Environment, url: &str, host: &str) -> Result<String, RuntimeError> {
+        Script::new(source, env)?.find_proxy_raw(url, host)
+    }
 
     fn test_env() -> Environment {
         let mut resolver = StaticResolver::default();

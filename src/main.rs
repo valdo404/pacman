@@ -1,11 +1,10 @@
+mod analysis;
 mod builtins;
-mod conditions;
 mod config;
 mod env_proxy;
 mod forwarder;
+mod grammar;
 mod handler;
-mod logic;
-mod pac;
 mod proxy_types;
 mod router;
 mod runtime;
@@ -42,8 +41,11 @@ enum Command {
     Serve(ServeArgs),
     /// Evaluate a PAC script for one or more URLs
     Eval(EvalArgs),
-    /// Statically analyze a PAC script and export its decision tree
+    /// Compile a PAC script into a rulebook (decision tree stored as JSON)
+    #[command(alias = "compile")]
     Analyze(AnalyzeArgs),
+    /// Print the JSON Schema of rulebooks
+    Schema,
 }
 
 #[derive(Args, Debug)]
@@ -92,8 +94,11 @@ enum Engine {
 #[derive(Args, Debug)]
 struct EvalArgs {
     /// PAC script: path, file:// or http(s):// URL
-    #[arg(long)]
-    pac: String,
+    #[arg(long, required_unless_present = "rules")]
+    pac: Option<String>,
+    /// Rulebook (JSON) produced by `pacman analyze --format json`; implies --engine tree
+    #[arg(long, conflicts_with = "pac")]
+    rules: Option<String>,
     #[arg(long, value_enum, default_value_t = Engine::Js)]
     engine: Engine,
     /// Pretend the local IP address is this one (myIpAddress)
@@ -112,9 +117,13 @@ struct EvalArgs {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 enum Format {
+    /// Human readable decision tree
     Text,
+    /// Rulebook (JSON)
     Json,
-    Js,
+    /// Equivalent PAC script generated from the rulebook
+    #[value(alias = "js")]
+    Pac,
 }
 
 #[derive(Args, Debug)]
@@ -124,6 +133,12 @@ struct AnalyzeArgs {
     pac: String,
     #[arg(long, value_enum, default_value_t = Format::Text)]
     format: Format,
+    /// Keep the original script in the rulebook, to decide its opaque parts at run time
+    #[arg(long)]
+    embed_script: bool,
+    /// Fail (exit code 2) when the rulebook is not fully static
+    #[arg(long)]
+    strict: bool,
 }
 
 fn parse_resolve(value: &str) -> Result<(String, std::net::IpAddr), String> {
@@ -159,6 +174,10 @@ async fn main() {
         Command::Serve(args) => serve(args).await,
         Command::Eval(args) => eval(args).await,
         Command::Analyze(args) => analyze(args).await,
+        Command::Schema => {
+            println!("{}", grammar::Rulebook::json_schema());
+            Ok(())
+        }
     };
     if let Err(e) = result {
         eprintln!("error: {e}");
@@ -168,7 +187,6 @@ async fn main() {
 
 async fn eval(args: EvalArgs) -> Result<(), BoxError> {
     let connector = Connector::new(Duration::from_secs(10), false);
-    let script = router::fetch(&args.pac, &connector).await?;
     let resolver = Arc::new(OverrideResolver {
         overrides: builtins::StaticResolver { hosts: args.resolve.into_iter().collect(), my_ip: args.my_ip },
         system: builtins::SystemResolver::default(),
@@ -177,20 +195,50 @@ async fn eval(args: EvalArgs) -> Result<(), BoxError> {
         Some(at) => Arc::new(builtins::FixedClock(at)),
         None => Arc::new(builtins::SystemClock),
     };
-    let tree = match args.engine {
-        Engine::Tree => Some(pac::analyze(&script)?),
-        Engine::Js => None,
+    let (script, book) = match (&args.pac, &args.rules) {
+        (_, Some(rules)) => {
+            let book = grammar::Rulebook::from_json(&router::fetch(rules, &connector).await?)?;
+            (book.source.as_ref().and_then(|s| s.script.clone()), Some(book))
+        }
+        (Some(pac), None) => {
+            let script = router::fetch(pac, &connector).await?;
+            let book = match args.engine {
+                Engine::Tree => Some(analysis::compile(&script)?),
+                Engine::Js => None,
+            };
+            (Some(script), book)
+        }
+        (None, None) => unreachable!("clap requires --pac or --rules"),
     };
     let env = runtime::Environment { resolver: resolver.clone(), clock: clock.clone() };
+    let mut js = match &script {
+        Some(script) => Some(runtime::Script::new(script, env)?),
+        None => None,
+    };
     for url in &args.urls {
         let uri: hyper::Uri = url.parse()?;
         let host = uri.host().ok_or_else(|| format!("{url}: missing host"))?;
-        let result = match &tree {
-            Some(tree) => {
-                let ctx = conditions::EvalContext { url, host, resolver: resolver.as_ref(), clock: clock.as_ref() };
-                tree.evaluate(&ctx).map(|p| p.to_string()).unwrap_or_default()
+        let pac_url = forwarder::pac_url(&uri);
+        let decided = match &book {
+            Some(book) => {
+                let ctx = grammar::Context { url: &pac_url, host, resolver: resolver.as_ref(), clock: clock.as_ref() };
+                match book.decision.evaluate(&ctx) {
+                    Ok(grammar::Outcome::Routes(routes)) => Some(routes.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; ")),
+                    Ok(grammar::Outcome::Undecided) => Some(String::new()),
+                    Ok(grammar::Outcome::Invalid(result)) => Some(format!("invalid result: {result}")),
+                    Err(e) if js.is_none() => Some(format!("indeterminate: {e}")),
+                    Err(e) => {
+                        tracing::info!("{url}: {e}; using the JavaScript runtime");
+                        None
+                    }
+                }
             }
-            None => runtime::find_proxy_once(&script, env.clone(), &forwarder::pac_url(&uri), host)?,
+            None => None,
+        };
+        let result = match (decided, js.as_mut()) {
+            (Some(result), _) => result,
+            (None, Some(js)) => js.find_proxy_raw(&pac_url, host)?,
+            (None, None) => unreachable!("no engine"),
         };
         println!("{url}\t{result}");
     }
@@ -198,14 +246,20 @@ async fn eval(args: EvalArgs) -> Result<(), BoxError> {
 }
 
 async fn analyze(args: AnalyzeArgs) -> Result<(), BoxError> {
-    use logic::ToJs;
     let connector = Connector::new(Duration::from_secs(10), false);
     let script = router::fetch(&args.pac, &connector).await?;
-    let tree = pac::analyze(&script)?;
+    let book = analysis::compile_with(&script, &analysis::Options { embed_script: args.embed_script })?;
+    for diagnostic in &book.diagnostics {
+        eprintln!("{:?}: {}{}", diagnostic.severity, diagnostic.message, diagnostic.js.as_ref().map(|js| format!(" [{js}]")).unwrap_or_default());
+    }
     match args.format {
-        Format::Json => println!("{}", serde_json::to_string_pretty(&tree)?),
-        Format::Js => println!("function FindProxyForURL(url, host) {{\n    {}\n}}", tree.to_js()),
-        Format::Text => print!("{}", tree.pretty()),
+        Format::Json => println!("{}", book.to_json()),
+        Format::Pac => print!("{}", book.to_pac()),
+        Format::Text => print!("{}", book.decision.pretty()),
+    }
+    if args.strict && !book.is_static() {
+        eprintln!("error: the rulebook has opaque parts");
+        std::process::exit(2);
     }
     Ok(())
 }

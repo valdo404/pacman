@@ -1,5 +1,3 @@
-use crate::logic::ToJs;
-
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum ProxyType {
     Direct,
@@ -10,12 +8,6 @@ pub enum ProxyType {
     Socks { host: String, port: u16 },
     Generic { host: String, port: u16 },
     ProxyFallbackChain(Vec<ProxyType>),  // Compound proxy chain
-}
-
-impl ToJs for ProxyType {
-    fn to_js(&self) -> String {
-        self.to_string()
-    }
 }
 
 impl ProxyType {
@@ -104,16 +96,15 @@ fn is_valid_host(host: &str) -> bool {
 
 #[cfg(test)]
 mod proxy_parsing_tests {
-    use crate::logic::{PacExpression};
     use super::*;
 
     #[test]
     fn test_compound_proxy_chain() {
         let proxy_str = "PROXY w3proxy.netscape.com:8080; PROXY mozilla.netscape.com:8081";
-        let expr = PacExpression::from_proxy_string(proxy_str).unwrap();
+        let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
-        if let PacExpression::Proxy(ProxyType::ProxyFallbackChain(chain)) = expr {
+        if let (ProxyType::ProxyFallbackChain(chain)) = expr {
             assert_eq!(chain.len(), 2);
 
             assert!(matches!(
@@ -135,12 +126,12 @@ mod proxy_parsing_tests {
     #[test]
     fn test_single_proxy() {
         let proxy_str = "PROXY single.proxy.com:8080";
-        let expr = PacExpression::from_proxy_string(proxy_str).unwrap();
+        let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
         assert!(matches!(
             expr,
-            PacExpression::Proxy(ProxyType::Generic { host, port })
+            (ProxyType::Generic { host, port })
             if host == "single.proxy.com" && port == 8080
         ));
     }
@@ -148,19 +139,19 @@ mod proxy_parsing_tests {
     #[test]
     fn test_direct() {
         let proxy_str = "DIRECT";
-        let expr = PacExpression::from_proxy_string(proxy_str).unwrap();
+        let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
-        assert!(matches!(expr, PacExpression::Proxy(ProxyType::Direct)));
+        assert!(matches!(expr, (ProxyType::Direct)));
     }
 
     #[test]
     fn test_mixed_proxy_types_chain() {
         let proxy_str = "PROXY main.proxy.com:8080; SOCKS4 backup.proxy.com:1080; HTTPS secure.proxy.com:443";
-        let expr = PacExpression::from_proxy_string(proxy_str).unwrap();
+        let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
-        if let PacExpression::Proxy(ProxyType::ProxyFallbackChain(chain)) = expr {
+        if let (ProxyType::ProxyFallbackChain(chain)) = expr {
             assert_eq!(chain.len(), 3);
 
             assert!(matches!(
@@ -183,22 +174,14 @@ mod proxy_parsing_tests {
     #[test]
     fn test_proxy_chain_roundtrip() {
         let original = "PROXY main.proxy.com:8080; SOCKS4 backup.proxy.com:1080";
-        let expr = PacExpression::from_proxy_string(original).unwrap();
-        println!("{:?}", expr);
-
-        if let PacExpression::Proxy(proxy) = expr {
-            let roundtrip = proxy.to_string();
-            assert_eq!(original, roundtrip);
-        } else {
-            panic!("Expected Proxy");
-        }
+        let proxy = ProxyType::from_str(original).unwrap();
+        assert_eq!(original, proxy.to_string());
     }
 }
 
 
 #[cfg(test)]
 mod to_js_tests {
-    use crate::logic::{ToJs};
     use super::*;
 
     #[test]
@@ -207,7 +190,7 @@ mod to_js_tests {
             host: "proxy.example.com".to_string(),
             port: 8080,
         };
-        let js = proxy.to_js();
+        let js = proxy.to_string();
         println!("Generated proxy JS:\n{}", js);
         assert_eq!(js, "PROXY proxy.example.com:8080");
     }
@@ -224,7 +207,7 @@ mod to_js_tests {
                 port: 8080,
             },
         ]);
-        let js = chain.to_js();
+        let js = chain.to_string();
         println!("Generated proxy chain JS:\n{}", js);
         assert_eq!(js, "PROXY primary.example.com:8080; PROXY backup.example.com:8080");
     }

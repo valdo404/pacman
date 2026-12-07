@@ -110,13 +110,13 @@ pub fn is_plain_host_name(host: &str) -> bool {
     !host.contains('.')
 }
 
+/// Case sensitive, as the reference implementation (`host` ends with `domain`).
 pub fn dns_domain_is(host: &str, domain: &str) -> bool {
-    host.to_ascii_lowercase().ends_with(&domain.to_ascii_lowercase())
+    host.ends_with(domain)
 }
 
+/// Case sensitive, as the reference implementation.
 pub fn local_host_or_domain_is(host: &str, hostdom: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let hostdom = hostdom.to_ascii_lowercase();
     host == hostdom || (!host.contains('.') && hostdom.starts_with(&format!("{host}.")))
 }
 
@@ -162,6 +162,23 @@ pub fn is_in_net(resolver: &dyn Resolver, host: &str, pattern: &str, mask: &str)
     }
 }
 
+/// `isInNetEx(host, "10.0.0.0/8")`: CIDR membership, IPv4 or IPv6.
+pub fn is_in_net_ex(resolver: &dyn Resolver, host: &str, prefix: &str) -> bool {
+    let Some((net, bits)) = prefix.split_once('/') else { return false };
+    let (Ok(net), Ok(bits)) = (net.parse::<IpAddr>(), bits.parse::<u32>()) else { return false };
+    match (resolver.resolve(host), net) {
+        (Some(IpAddr::V4(ip)), IpAddr::V4(net)) if bits <= 32 => {
+            let mask = if bits == 0 { 0 } else { u32::MAX << (32 - bits) };
+            u32::from(ip) & mask == u32::from(net) & mask
+        }
+        (Some(IpAddr::V6(ip)), IpAddr::V6(net)) if bits <= 128 => {
+            let mask = if bits == 0 { 0 } else { u128::MAX << (128 - bits) };
+            u128::from(ip) & mask == u128::from(net) & mask
+        }
+        _ => false,
+    }
+}
+
 pub fn dns_resolve(resolver: &dyn Resolver, host: &str) -> Option<String> {
     resolver.resolve(host).map(|ip| ip.to_string())
 }
@@ -171,7 +188,8 @@ pub fn is_resolvable(resolver: &dyn Resolver, host: &str) -> bool {
 }
 
 /// Argument of the time based functions: either a number or a string.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
 pub enum Arg {
     Num(i64),
     Str(String),
@@ -337,7 +355,8 @@ mod tests {
     fn host_helpers() {
         assert!(is_plain_host_name("intranet"));
         assert!(!is_plain_host_name("www.example.com"));
-        assert!(dns_domain_is("www.Example.com", ".example.com"));
+        assert!(dns_domain_is("www.example.com", ".example.com"));
+        assert!(!dns_domain_is("www.EXAMPLE.com", ".example.com"));
         assert!(!dns_domain_is("www.example.org", ".example.com"));
         assert!(local_host_or_domain_is("www", "www.mozilla.org"));
         assert!(local_host_or_domain_is("www.mozilla.org", "www.mozilla.org"));
@@ -364,6 +383,12 @@ mod tests {
         assert!(is_in_net(&r, "198.95.249.79", "198.95.249.79", "255.255.255.255"));
         assert!(!is_in_net(&r, "unknown.host", "10.0.0.0", "255.0.0.0"));
         assert!(is_resolvable(&r, "intranet.corp"));
+        assert!(is_in_net_ex(&r, "intranet.corp", "10.0.0.0/8"));
+        assert!(!is_in_net_ex(&r, "intranet.corp", "11.0.0.0/8"));
+        assert!(is_in_net_ex(&r, "::1", "::/0"));
+        assert!(is_in_net_ex(&r, "10.0.0.1", "0.0.0.0/0"));
+        assert!(!is_in_net_ex(&r, "10.0.0.1", "garbage"));
+        assert!(!is_in_net_ex(&r, "10.0.0.1", "10.0.0.0/33"));
         assert_eq!(dns_resolve(&r, "intranet.corp").as_deref(), Some("10.1.2.3"));
     }
 
