@@ -245,6 +245,19 @@ fn string_operations() {
         r#"url.substring(0, 100) == "ftp://github.com/""#,
         r#"`${host}` == "github.com""#,
         r#"dnsResolve(host).length > 3"#,
+        // truthiness of request dependent values
+        "url", "host.toLowerCase()", "myIpAddress()", "dnsResolve(host)", "host.length", "url.indexOf('x')",
+        "url.indexOf('')", "dnsDomainLevels(host)", "url.substring(3)", "url.substring(30)", "host.substring(2, 2)",
+        // comparisons with constants of other types
+        "dnsResolve(host) == null", "dnsResolve(host) === null", "dnsResolve(host) == undefined", "dnsResolve(host) != '10.0.0.5'",
+        "isPlainHostName(host) == 1", "isPlainHostName(host) == 0", "(host == 'intranet') == 'x'", "(host == 'intranet') === true",
+        "host == null", "url.substring(0, 4) == undefined", "[] == null", "host.length != 9", "host.length < 9.5",
+        "host.length >= 10.2", "host.length == 7.5", "host.length === NaN", "url.indexOf('/') > 0", "url.indexOf('/') < 0",
+        "url.indexOf('//') != 0.5", "dnsDomainLevels(host) < 1.5", "dnsDomainLevels(host) > 0.5", "dnsDomainLevels(host) == 0.5",
+        "dnsDomainLevels(host) != NaN", "2 > dnsDomainLevels(host)", "-1 == url.indexOf('admin')", "url.charAt(0) == 'h'",
+        "url.substring(0, 0) == ''", "url.substring(0, 4) == 'ftp:/'", "host.substring(0) == 'intranet'",
+        "url.slice(0, 5) == 'http:'", "url.substr(0) == url", "(isPlainHostName(host) ? 1 : 2) > 1",
+        "typeof (isPlainHostName(host) ? 'a' : 'b') == 'string'",
     ] {
         differential(&fpu(&format!(r#"if ({cond}) return "PROXY yes:1"; return "DIRECT";"#)));
     }
@@ -415,6 +428,30 @@ fn loops_depending_on_the_request_are_opaque() {
     assert!(!book.diagnostics.is_empty());
     let report = differential(&source);
     assert!(report.indeterminate > 0);
+}
+
+#[test]
+fn loops_with_request_dependent_conditions() {
+    assert_static(&fpu(r#"var i = 0; while (i < 5 && dnsDomainLevels(host) > i) i++; return "PROXY l" + i + ":1";"#));
+    assert_static(&fpu(r#"for (var i = 0; i < 12 && i < host.length; i++) {} return i > 10 ? "PROXY long:1" : "DIRECT";"#));
+    assert_static(&fpu(r#"var n = 0; do { n++; } while (n < 3 && !isPlainHostName(host)); return "PROXY n" + n + ":1";"#));
+    // too many symbolic iterations: opaque
+    let book = compile(&fpu(r#"var i = 0; while (url.length > i) i++; return "PROXY l:" + i;"#)).unwrap();
+    assert!(!book.is_static());
+}
+
+#[test]
+fn global_code_depending_on_the_environment() {
+    let source = r#"
+        var office = isInNet(myIpAddress(), "10.0.0.0", "255.0.0.0");
+        if (!office) { [0].sort(function () {}); }
+        function FindProxyForURL(url, host) { return office ? "PROXY office:3128" : "DIRECT"; }
+    "#;
+    let book = compile(source).unwrap();
+    assert!(!book.is_static());
+    // the office branch is decided, the other one is not
+    let report = differential_book(source, &book);
+    assert!(report.checked > 0);
 }
 
 #[test]
@@ -859,5 +896,150 @@ mod generated {
             let back = Rulebook::from_json(&book.to_json()).unwrap();
             prop_assert_eq!(&back, &book);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time evaluation: values must match the JavaScript engine exactly.
+// ---------------------------------------------------------------------------
+
+/// Compiles `return "" + (expression)` and returns the folded string, or `None` if the
+/// expression was not evaluated at compile time.
+fn folded(expression: &str) -> Option<String> {
+    let book = compile(&fpu(&format!("return '' + ({expression});"))).unwrap();
+    match book.decision {
+        Node::Invalid { result } => Some(result),
+        Node::Undecided => Some(String::new()),
+        Node::Return { routes } => Some(routes.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("; ")),
+        _ => None,
+    }
+}
+
+fn evaluated(expression: &str) -> String {
+    let env = Environment { resolver: Arc::new(resolver()), clock: Arc::new(FixedClock(clocks()[0].0)) };
+    let mut script = runtime::Script::new(&fpu(&format!("return '' + ({expression});")), env).unwrap();
+    script.find_proxy_raw("http://www.example.com/", "www.example.com").unwrap()
+}
+
+#[test]
+fn constant_folding_matches_javascript() {
+    let expressions = [
+        // numbers and conversions
+        "1 + 2", "'3' * '4'", "10 / 4", "10 % 3", "7 - '2'", "-'5'", "+''", "+' 12 '", "+'0x1F'", "+'1e3'", "+'abc'",
+        "1 / 0", "-1 / 0", "0 / 0", "true + 1", "null + 1", "undefined + 1", "[] + 1", "[1, 2] + ''", "[1, [2, 3]] + ''",
+        "({}) + ''", "1.5 + ''", "0.1 + 0.2", "1e21", "1e-7", "123456789012", "-0", "-1.5", "2e-3", "1.25e+30", "Infinity",
+        "NaN", "-'-3'", "+true", "+null", "+undefined", "+[]", "+'  '",
+        // equality and comparisons
+        "null == undefined", "null === undefined", "1 == '1'", "1 === '1'", "0 == ''", "'a' < 'b'", "'B' < 'a'",
+        "2 < '10'", "'2' < '10'", "NaN < 1", "1 <= 1", "null >= 0", "true == 1", "NaN == NaN", "'1' != 1", "'1' !== 1",
+        "null == 0", "undefined == false", "'' == false", "3 > 2 > 1",
+        // operators
+        "(1, 2, 3)", "1 ? 'a' : 'b'", "0 || 'x'", "'' && 'y'", "null ?? 'z'", "0 ?? 'z'", "!0", "!''", "!'a'", "!!NaN",
+        "void 0", "typeof 1", "typeof 'a'", "typeof null", "typeof undefined", "typeof []", "typeof {}",
+        "typeof function () {}", "typeof isPlainHostName", "typeof notDefined", "typeof host", "typeof url.length",
+        "typeof (host == 'a')", "typeof (host ? 1 : 2)", "`a${1 + 1}b`", "`${[1, 2]}`",
+        // arrays and objects
+        "[null, undefined, 3].join('-')", "[1, 2, 3].indexOf(2)", "[1, 2].includes(3)", "[1].concat([2, 3], 4).join()",
+        "'abc'.length", "'abc'[1]", "'abc'[5]", "[1, 2, 3][1]", "[1, 2, 3].length", "[1, , 3].length",
+        "({ a: 1, 'b': 2, 3: 'c' })[3]", "({ a: { b: 'deep' } }).a.b", "({ a: 1 }).zz",
+        // strings
+        "'  a b '.trim()", "'ABC'.toLowerCase()", "'abc'.toUpperCase()", "'hello'.indexOf('l')", "'hello'.indexOf('l', 3)",
+        "'hello'.lastIndexOf('l')", "'hello'.charAt(1)", "'hello'.charAt(9)", "'hello'.substring(3, 1)",
+        "'hello'.substring(-2)", "'hello'.substring(2)", "'hello'.slice(-3)", "'hello'.slice(1, -1)", "'hello'.slice(3, 1)",
+        "'hello'.substr(-3, 2)", "'hello'.substr(1)", "'hello'.substr(1, 0)", "'a,b,,c'.split(',')", "'abc'.split('')",
+        "'abc'.split()", "'a-b-c'.replace('-', '+')", "'ab'.concat('cd', 1)", "'abc'.startsWith('ab')",
+        "'abc'.endsWith('bc')", "'abc'.includes('d')", "'x'.toString()",
+        // PAC functions on constants
+        "convert_addr('10.0.0.1')", "isPlainHostName('a.b')", "dnsDomainLevels('a.b.c')", "dnsDomainIs('a.b.com', '.b.com')",
+        "localHostOrDomainIs('www', 'www.x.com')", "shExpMatch('abc', 'a*')", "isInNet('10.1.2.3', '10.0.0.0', '255.0.0.0')",
+        "isInNetEx('10.1.2.3', '10.0.0.0/8')", "isResolvable('1.2.3.4')", "dnsResolve('1.2.3.4')", "alert('x')",
+        // functions, scopes and statements
+        "(function () { var a = 1; a += 2; a -= 1; a *= 3; a /= 2; a %= 2; return a; })()",
+        "(function (a, b) { return b; })(1)",
+        "(() => { let s = 0; for (let i = 0; i < 5; i++) s += i; return s; })()",
+        "(function f(n) { return n ? n + f(n - 1) : 0; })(4)",
+        "(function () { var x; x ||= 'a'; var y = 1; y &&= 2; var z = null; z ??= 3; return x + y + z; })()",
+        "(function () { var s = ''; for (var c of 'abc') s = c + s; return s; })()",
+        "(function () { var s = ''; for (var k in 'ab') s += k; for (var j in [5, 6]) s += j; return s; })()",
+        "(function () { var i = 0; do { i++; } while (i < 3); return i; })()",
+        "(function () { switch (3) { case 1: return 'a'; case 3: return 'c'; } })()",
+        "(function () { var a = 1; { let a = 2; } return a; })()",
+        "(function () { return typeof g; function g() {} })()",
+        "(function () { var i = 10, j = i++ + ++i; return i + ':' + j; })()",
+        "(function () { var n = 0; while (true) { if (++n > 4) break; } return n; })()",
+        "(function () { var t = 0; for (var i = 0; i < 4; i++) { if (i % 2) continue; t += i; } return t; })()",
+        "[3, 1, 2].map(function (x) { return x * 2; }).join(':')",
+        "[1, 2, 3].filter((x) => x > 1).length", "[1, 2, 3].some((x) => x > 2)", "[1, 2, 3].every((x) => x > 2)",
+        "[1, 2, 3].find((x) => x > 1)", "[1, 2, 3].findIndex((x) => x > 5)",
+        "(function () { var r = []; [1, 2].forEach(function (x, i, all) { r = r.concat([x + i + all.length]); }); return r; })()",
+    ];
+    let mut opaque = Vec::new();
+    for expression in expressions {
+        match folded(expression) {
+            Some(value) => {
+                let js = evaluated(expression);
+                // "undefined", "null" and "" all mean "no decision"
+                let js = if js == "undefined" || js == "null" { String::new() } else { js };
+                assert_eq!(value, js, "{expression}");
+            }
+            None => opaque.push(expression),
+        }
+    }
+    assert!(opaque.is_empty(), "not folded: {opaque:?}");
+}
+
+#[test]
+fn unsupported_constructs_are_opaque() {
+    for body in [
+        "var [a, b] = [1, 2]; return a;",
+        "var { a } = { a: 1 }; return a;",
+        "for (var [a] of [[1]]) {} return 'DIRECT';",
+        "outer: for (;;) { break outer; } return 'DIRECT';",
+        "with ({}) { } return 'DIRECT';",
+        "class A {} return 'DIRECT';",
+        "var x = [...[1]]; return x;",
+        "var o = { ...{} }; return o;",
+        "var o = { get a() { return 1; } }; return o.a;",
+        "var o = { [host]: 1 }; return o;",
+        "return Math.max(1, 2);",
+        "return pick(...[host]);",
+        "function f(...r) { return r; } return f(1);",
+        "function f({ a }) { return a; } return f({});",
+        "return (1)();",
+        "return host - 1;",
+        "return url < host;",
+        "return host == url;",
+        "return [host] == 1;",
+        "return dnsResolve(host).toUpperCase();",
+        "return url.substring(host.length);",
+        "return url.substring(-1, 3) == 'x';",
+        "return url.substring(1, 3) == '*x';",
+        "return url.indexOf(host) == 0;",
+        "return url.indexOf('/') == 4;",
+        "return host.split('.');",
+        "return host.trim();",
+        "return [1].filter((x) => isPlainHostName(host)).length;",
+        "return dnsDomainIs(host, url);",
+        "return isInNet(host, url, '255.0.0.0');",
+        "return weekdayRange(host);",
+        "return sortIpAddressList('1.1.1.1');",
+        "return convert_addr(host);",
+        "return ({}).x.y;",
+        "var a = [1]; a[0] = host; return a[0];",
+        "var o = {}; o.k = 1; return o.k;",
+        "[host] = [1]; return 'DIRECT';",
+        "return typeof dnsResolve(host);",
+        "return typeof x.y;",
+        "return -host;",
+        "return host ?? 'x';",
+        "return dnsResolve(host) ?? 'x';",
+        "return url.length < host.length;",
+        "return host.length == 1e9;",
+    ] {
+        let source = fpu(body);
+        let book = compile(&source).unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert!(!book.is_static(), "{body}\n{}", book.decision.pretty());
+        assert!(!book.diagnostics.is_empty(), "{body}");
+        differential_book(&source, &book);
     }
 }

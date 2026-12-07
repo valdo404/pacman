@@ -1,6 +1,7 @@
 mod analysis;
 mod builtins;
 mod config;
+mod engine;
 mod env_proxy;
 mod forwarder;
 mod grammar;
@@ -50,9 +51,12 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct ServeArgs {
-    /// PAC script: path, file:// or http(s):// URL
-    #[arg(long)]
+    /// PAC script or rulebook (JSON): path, file:// or http(s):// URL
+    #[arg(long, alias = "rules")]
     pac: Option<String>,
+    /// How PAC scripts are evaluated (rulebooks always use the tree, with the JavaScript runtime for opaque parts)
+    #[arg(long, value_enum, default_value_t = Engine::Js)]
+    engine: Engine,
     /// Reload the PAC script every N seconds (0 disables)
     #[arg(long, default_value_t = 300)]
     pac_refresh: u64,
@@ -252,6 +256,15 @@ async fn analyze(args: AnalyzeArgs) -> Result<(), BoxError> {
     for diagnostic in &book.diagnostics {
         eprintln!("{:?}: {}{}", diagnostic.severity, diagnostic.message, diagnostic.js.as_ref().map(|js| format!(" [{js}]")).unwrap_or_default());
     }
+    let mut routes: Vec<String> = book.decision.routes().iter().map(|r| r.to_string()).collect();
+    routes.sort();
+    routes.dedup();
+    eprintln!(
+        "{} nodes, {} distinct routes, {}",
+        book.decision.size(),
+        routes.len(),
+        if book.is_static() { "fully static" } else { "with opaque parts" }
+    );
     match args.format {
         Format::Json => println!("{}", book.to_json()),
         Format::Pac => print!("{}", book.to_pac()),
@@ -278,8 +291,11 @@ async fn serve(args: ServeArgs) -> Result<(), BoxError> {
     }
     let pac = match &args.pac {
         Some(location) => {
-            let source = PacSource::load(location, &connector, runtime::Environment::default(), args.workers).await?;
-            tracing::info!("loaded PAC script from {location}");
+            let kind = match args.engine {
+                Engine::Js => engine::EngineKind::Js,
+                Engine::Tree => engine::EngineKind::Tree,
+            };
+            let source = PacSource::load(location, &connector, kind, runtime::Environment::default(), args.workers).await?;
             if args.pac_refresh > 0 {
                 source.spawn_refresh(connector.clone(), Duration::from_secs(args.pac_refresh));
             }
@@ -290,8 +306,11 @@ async fn serve(args: ServeArgs) -> Result<(), BoxError> {
 
     let pac_script: Option<Box<dyn Fn() -> String + Send + Sync>> =
         pac.clone().map(|p| Box::new(move || p.script()) as Box<dyn Fn() -> String + Send + Sync>);
+    type RulesFn = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
+    let rules: Option<RulesFn> =
+        pac.clone().map(|p| Box::new(move || p.rulebook().map(|b| b.to_json()).map_err(|e| e.to_string())) as RulesFn);
     let forwarder: Arc<dyn Forwarder> = Arc::new(RoutingForwarder::new(Router { fixed, env, pac }, connector));
-    let state = Arc::new(State { forwarder, advertised: args.listen.to_string(), pac_script });
+    let state = Arc::new(State { forwarder, advertised: args.listen.to_string(), pac_script, rules });
 
     let plain = serve_plain(args.listen, state.clone());
     match (args.tls_listen, args.cert, args.key) {

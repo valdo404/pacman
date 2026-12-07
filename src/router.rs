@@ -3,9 +3,11 @@
 //! Priority order: explicit `--upstream-proxy`, then `http_proxy` / `https_proxy` /
 //! `no_proxy` environment variables, then the PAC script, then `DIRECT`.
 
+use crate::engine::{self, EngineKind, Loaded};
 use crate::env_proxy::EnvProxies;
+use crate::grammar::Rulebook;
 use crate::proxy_types::ProxyType;
-use crate::runtime::{Environment, PacRuntime};
+use crate::runtime::Environment;
 use crate::upstream::{Connector, HttpStream, Route};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Empty, Limited};
@@ -61,39 +63,61 @@ impl Router {
     }
 }
 
-/// A PAC script loaded from a file or a URL, optionally refreshed periodically.
+/// A PAC script or a rulebook loaded from a file or a URL, optionally refreshed periodically.
 pub struct PacSource {
     location: String,
+    kind: EngineKind,
     env: Environment,
     workers: usize,
-    state: RwLock<(String, PacRuntime)>,
+    /// Raw content (to detect changes) and the loaded engine.
+    state: RwLock<(String, Arc<Loaded>)>,
 }
 
 impl PacSource {
-    pub async fn load(location: &str, connector: &Connector, env: Environment, workers: usize) -> Result<Arc<Self>, BoxError> {
-        let script = fetch(location, connector).await?;
-        let runtime = PacRuntime::new(&script, env.clone(), workers)?;
-        Ok(Arc::new(Self { location: location.to_string(), env, workers, state: RwLock::new((script, runtime)) }))
+    pub async fn load(
+        location: &str,
+        connector: &Connector,
+        kind: EngineKind,
+        env: Environment,
+        workers: usize,
+    ) -> Result<Arc<Self>, BoxError> {
+        let content = fetch(location, connector).await?;
+        let loaded = Arc::new(engine::load(&content, kind, env.clone(), workers)?);
+        tracing::info!("loaded {location} ({} engine)", loaded.engine.name());
+        Ok(Arc::new(Self { location: location.to_string(), kind, env, workers, state: RwLock::new((content, loaded)) }))
     }
 
+    fn loaded(&self) -> Arc<Loaded> {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).1.clone()
+    }
 
+    /// PAC script for clients.
     pub fn script(&self) -> String {
-        self.state.read().unwrap_or_else(|e| e.into_inner()).0.clone()
+        self.loaded().script.clone()
+    }
+
+    /// The rulebook, compiled on demand when the JavaScript engine is used.
+    pub fn rulebook(&self) -> Result<Arc<Rulebook>, BoxError> {
+        let loaded = self.loaded();
+        match &loaded.rulebook {
+            Some(book) => Ok(book.clone()),
+            None => Ok(Arc::new(crate::analysis::compile(&loaded.script)?)),
+        }
     }
 
     pub async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<ProxyType>, BoxError> {
-        let runtime = self.state.read().unwrap_or_else(|e| e.into_inner()).1.clone();
-        Ok(runtime.find_proxy(url, host).await?)
+        let loaded = self.loaded();
+        loaded.engine.find_proxy(url, host).await
     }
 
-    /// Reloads the script; keeps the current one if the new one cannot be loaded.
+    /// Reloads the source; keeps the current one if the new one cannot be loaded.
     pub async fn reload(&self, connector: &Connector) -> Result<bool, BoxError> {
-        let script = fetch(&self.location, connector).await?;
-        if script == self.script() {
+        let content = fetch(&self.location, connector).await?;
+        if content == self.state.read().unwrap_or_else(|e| e.into_inner()).0 {
             return Ok(false);
         }
-        let runtime = PacRuntime::new(&script, self.env.clone(), self.workers)?;
-        *self.state.write().unwrap_or_else(|e| e.into_inner()) = (script, runtime);
+        let loaded = Arc::new(engine::load(&content, self.kind, self.env.clone(), self.workers)?);
+        *self.state.write().unwrap_or_else(|e| e.into_inner()) = (content, loaded);
         Ok(true)
     }
 
@@ -195,7 +219,9 @@ mod tests {
         std::fs::write(&path, r#"function FindProxyForURL(url, host) { return isPlainHostName(host) ? "DIRECT" : "PROXY pac.example:3128; DIRECT"; }"#).unwrap();
 
         let connector = Connector::new(Duration::from_secs(1), false);
-        let pac = PacSource::load(path.to_str().unwrap(), &connector, test_env(), 1).await.unwrap();
+        let pac = PacSource::load(path.to_str().unwrap(), &connector, EngineKind::Js, test_env(), 1).await.unwrap();
+        assert!(pac.script().contains("isPlainHostName"));
+        assert!(pac.rulebook().unwrap().is_static());
         let mut router = Router { fixed: None, env: EnvProxies::default(), pac: Some(pac) };
 
         let d = router.decide("http://www.example.com/", "http", "www.example.com", 80).await;

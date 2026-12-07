@@ -16,6 +16,8 @@ pub struct State {
     pub advertised: String,
     /// Original PAC script, served at `/pac` when available.
     pub pac_script: Option<Box<dyn Fn() -> String + Send + Sync>>,
+    /// Rulebook (JSON) of the loaded PAC script.
+    pub rules: Option<Box<dyn Fn() -> Result<String, String> + Send + Sync>>,
 }
 
 fn full(status: StatusCode, content_type: &str, body: impl Into<Bytes>) -> Response<Body> {
@@ -92,6 +94,13 @@ async fn handle_local(req: Request<Incoming>, state: &State) -> Response<Body> {
         ),
         (&Method::GET, "/pac") => match &state.pac_script {
             Some(script) => full(StatusCode::OK, "application/x-ns-proxy-autoconfig", script()),
+            None => text(StatusCode::NOT_FOUND, "no PAC script loaded"),
+        },
+        (&Method::GET, "/rules") => match &state.rules {
+            Some(rules) => match rules() {
+                Ok(json) => full(StatusCode::OK, "application/json", json),
+                Err(e) => text(StatusCode::UNPROCESSABLE_ENTITY, &format!("cannot compile the PAC script: {e}")),
+            },
             None => text(StatusCode::NOT_FOUND, "no PAC script loaded"),
         },
         (&Method::GET, "/decision") => {

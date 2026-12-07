@@ -104,7 +104,7 @@ mod proxy_parsing_tests {
         let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
-        if let (ProxyType::ProxyFallbackChain(chain)) = expr {
+        if let ProxyType::ProxyFallbackChain(chain) = expr {
             assert_eq!(chain.len(), 2);
 
             assert!(matches!(
@@ -131,7 +131,7 @@ mod proxy_parsing_tests {
 
         assert!(matches!(
             expr,
-            (ProxyType::Generic { host, port })
+            ProxyType::Generic { host, port }
             if host == "single.proxy.com" && port == 8080
         ));
     }
@@ -142,7 +142,7 @@ mod proxy_parsing_tests {
         let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
-        assert!(matches!(expr, (ProxyType::Direct)));
+        assert!(matches!(expr, ProxyType::Direct));
     }
 
     #[test]
@@ -151,7 +151,7 @@ mod proxy_parsing_tests {
         let expr = ProxyType::from_str(proxy_str).unwrap();
         println!("{:?}", expr);
 
-        if let (ProxyType::ProxyFallbackChain(chain)) = expr {
+        if let ProxyType::ProxyFallbackChain(chain) = expr {
             assert_eq!(chain.len(), 3);
 
             assert!(matches!(

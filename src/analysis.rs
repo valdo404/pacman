@@ -946,6 +946,13 @@ impl<'a> Compiler<'a> {
     // ---------------------------------------------------------- expressions
 
     fn eval(&mut self, expression: &'a Expression<'a>, state: &mut State) -> Val {
+        match self.eval_expression(expression, state) {
+            Val::Cond(Condition::Const { value }) => Val::Bool(value),
+            value => value,
+        }
+    }
+
+    fn eval_expression(&mut self, expression: &'a Expression<'a>, state: &mut State) -> Val {
         if let Some(exhausted) = self.budget(expression.span()) {
             return exhausted;
         }
@@ -1119,38 +1126,47 @@ impl<'a> Compiler<'a> {
                 None => c.unknown(span, "typeof of a value unknown at compile time"),
             },
             (UnaryOperator::Void, _) => Val::Undefined,
-            (UnaryOperator::UnaryNegation, value) if value.is_const() => Val::Num(-to_number(value)),
-            (UnaryOperator::UnaryPlus, value) if value.is_const() => Val::Num(to_number(value)),
+            (UnaryOperator::UnaryNegation, value) if to_primitive(value).is_some() => {
+                Val::Num(-to_number(&to_primitive(value).expect("primitive")))
+            }
+            (UnaryOperator::UnaryPlus, value) if to_primitive(value).is_some() => {
+                Val::Num(to_number(&to_primitive(value).expect("primitive")))
+            }
             _ => c.unknown(span, "unsupported unary operation"),
         })
     }
 
     fn logical(&mut self, l: &'a LogicalExpression<'a>, state: &mut State) -> Val {
         let left = self.eval(&l.left, state);
-        let condition = match l.operator {
+        self.short_circuit(l.operator, left, &l.right, l.span, state)
+    }
+
+    /// `left && right`, `left || right`, `left ?? right`: `right` is only evaluated when needed.
+    fn short_circuit(&mut self, operator: LogicalOperator, left: Val, right: &'a Expression<'a>, span: Span, state: &mut State) -> Val {
+        let condition = match operator {
             LogicalOperator::Coalesce => match &left {
                 Val::Undefined | Val::Null => Condition::Const { value: false },
                 v if v.is_const() || matches!(v, Val::Subject(s) if *s != Subject::ResolvedHost) => {
                     Condition::Const { value: true }
                 }
                 Val::Subject(Subject::ResolvedHost) => Condition::IsResolvable { subject: Subject::Host },
-                _ => return self.unknown(l.span, "?? on a value unknown at compile time"),
+                _ => return self.unknown(span, "?? on a value unknown at compile time"),
             },
             _ => self.truth(&left),
         };
         // `a && b`: b is evaluated when a is truthy; `a || b` and `a ?? b` when it is not.
-        let evaluates_right = match l.operator {
+        let evaluates_right = match operator {
             LogicalOperator::And => condition.clone(),
             _ => condition.clone().not(),
         };
         match evaluates_right.clone().simplify() {
             Condition::Const { value: false } => left,
-            Condition::Const { value: true } => self.eval(&l.right, state),
+            Condition::Const { value: true } => self.eval(right, state),
             evaluates_right => {
                 let mut other = state.clone();
-                let right = self.eval(&l.right, &mut other);
+                let right = self.eval(right, &mut other);
                 *state = State::merge(&evaluates_right, other, std::mem::take(state));
-                match l.operator {
+                match operator {
                     LogicalOperator::And => Val::choice(condition, right, left),
                     _ => Val::choice(condition, left, right),
                 }
@@ -1159,27 +1175,21 @@ impl<'a> Compiler<'a> {
     }
 
     fn assign(&mut self, a: &'a AssignmentExpression<'a>, state: &mut State) -> Val {
-        let value = self.eval(&a.right, state);
         match &a.left {
             AssignmentTarget::AssignmentTargetIdentifier(id) => {
                 let name = id.name.as_str();
                 let value = match a.operator {
-                    AssignmentOperator::Assign => value,
+                    AssignmentOperator::Assign => self.eval(&a.right, state),
                     op => {
                         let current = self.identifier(name, id.span, state);
-                        match op.to_binary_operator() {
-                            Some(binary) => self.binary(binary, current, value, a.span),
-                            None => match op.to_logical_operator() {
-                                Some(LogicalOperator::Or) => {
-                                    let c = self.truth(&current);
-                                    Val::choice(c, current, value)
-                                }
-                                Some(LogicalOperator::And) => {
-                                    let c = self.truth(&current);
-                                    Val::choice(c, value, current)
-                                }
-                                _ => self.unknown(a.span, "unsupported assignment"),
-                            },
+                        match (op.to_binary_operator(), op.to_logical_operator()) {
+                            (Some(binary), _) => {
+                                let value = self.eval(&a.right, state);
+                                self.binary(binary, current, value, a.span)
+                            }
+                            // `x ||= y` is `x = x || y` for a variable
+                            (None, Some(logical)) => self.short_circuit(logical, current, &a.right, a.span, state),
+                            (None, None) => self.unknown(a.span, "unsupported assignment"),
                         }
                     }
                 };
@@ -1187,12 +1197,15 @@ impl<'a> Compiler<'a> {
                 value
             }
             target => {
+                let value = self.eval(&a.right, state);
                 // Mutating an object or array: forget the base variable.
-                if let Some(member) = target.as_member_expression() {
-                    if let Expression::Identifier(base) = member.object() {
+                match target.as_member_expression().and_then(|m| base_identifier(m.object())) {
+                    Some(base) => {
                         let unknown = self.unknown(a.span, "object mutation is not supported");
-                        state.assign(base.name.as_str(), unknown);
+                        state.assign(base, unknown);
                     }
+                    // destructuring or exotic targets: anything may change
+                    None => self.effects = true,
                 }
                 value
             }
@@ -1509,6 +1522,12 @@ impl<'a> Compiler<'a> {
         }
         let mut scopes: Vec<BTreeMap<String, Val>> = state.scopes.iter().take(depth).cloned().collect();
         let mut locals = BTreeMap::new();
+        // A named function expression can refer to itself.
+        if let Callable::Function(f) = function {
+            if let Some(id) = &f.id {
+                locals.insert(id.name.as_str().to_string(), Val::Function(index, depth));
+            }
+        }
         for (i, parameter) in function.params().items.iter().enumerate() {
             let BindingPattern::BindingIdentifier(id) = &parameter.pattern else {
                 return (self.unknown(parameter.span, "destructuring parameters are not supported"), state.clone());
@@ -2015,14 +2034,33 @@ fn to_number(value: &Val) -> f64 {
 /// JavaScript number to string conversion (common cases).
 fn js_number(n: f64) -> String {
     if n.is_nan() {
-        "NaN".into()
-    } else if n.is_infinite() {
-        if n > 0.0 { "Infinity".into() } else { "-Infinity".into() }
-    } else if n == n.trunc() && n.abs() < 1e21 {
-        format!("{}", n as i64)
-    } else {
-        format!("{n}")
+        return "NaN".into();
     }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity".into() } else { "-Infinity".into() };
+    }
+    if n == 0.0 {
+        return "0".into();
+    }
+    // Number::toString: shortest round-trip digits, then placement of the decimal point.
+    let sign = if n < 0.0 { "-" } else { "" };
+    let scientific = format!("{:e}", n.abs());
+    let (mantissa, exponent) = scientific.split_once('e').expect("exponent");
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    let k = digits.len() as i32;
+    let point = exponent.parse::<i32>().expect("exponent") + 1;
+    let body = if k <= point && point <= 21 {
+        format!("{digits}{}", "0".repeat((point - k) as usize))
+    } else if 0 < point && point <= 21 {
+        format!("{}.{}", &digits[..point as usize], &digits[point as usize..])
+    } else if -6 < point && point <= 0 {
+        format!("0.{}{digits}", "0".repeat((-point) as usize))
+    } else {
+        let e = point - 1;
+        let e = if e >= 0 { format!("+{e}") } else { e.to_string() };
+        if k == 1 { format!("{digits}e{e}") } else { format!("{}.{}e{e}", &digits[..1], &digits[1..]) }
+    };
+    format!("{sign}{body}")
 }
 
 /// `String(value)` for values known at compile time.
@@ -2046,6 +2084,15 @@ fn to_js_string(value: &Val) -> Option<String> {
         Val::Object(_) => "[object Object]".into(),
         _ => return None,
     })
+}
+
+/// `ToPrimitive` for values known at compile time (arrays and objects become strings).
+fn to_primitive(value: &Val) -> Option<Val> {
+    match value {
+        v if v.is_const() => Some(v.clone()),
+        Val::Array(_) | Val::Object(_) => to_js_string(value).map(Val::Str),
+        _ => None,
+    }
 }
 
 /// Operand of `+` converted to a string, for constant operands.
