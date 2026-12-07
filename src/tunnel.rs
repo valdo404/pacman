@@ -77,3 +77,39 @@ pub async fn tunnel(upgraded: Upgraded, mut upstream: BoxedIo, target: &str) -> 
     tracing::debug!("tunnel {target} closed: {} bytes sent, {from_server} bytes received", from_client + n as u64);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn client_hello(server: &str, alpn: &[&[u8]]) -> Vec<u8> {
+        let mut config =
+            crate::upstream::client_config_builder().with_root_certificates(rustls::RootCertStore::empty()).with_no_client_auth();
+        config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        let name = rustls::pki_types::ServerName::try_from(server.to_string()).unwrap();
+        let mut connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+        let mut bytes = Vec::new();
+        connection.write_tls(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn client_hello_fields() {
+        let hello = extract_tls_info(&client_hello("www.example.com", &[b"h2", b"http/1.1"])).unwrap();
+        assert_eq!(hello.sni.as_deref(), Some("www.example.com"));
+        assert_eq!(hello.alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
+        assert!(!hello.cipher_suites.is_empty());
+        assert!(hello.extensions.contains(&0)); // server_name
+
+        // no SNI for IP addresses
+        let hello = extract_tls_info(&client_hello("10.0.0.1", &[])).unwrap();
+        assert_eq!(hello.sni, None);
+        assert!(hello.alpn.is_empty());
+
+        assert!(extract_tls_info(b"GET / HTTP/1.1\r\n\r\n").is_none());
+        assert!(extract_tls_info(&[0x16, 3, 1]).is_none());
+        // an alert record is not a handshake
+        assert!(extract_tls_info(&[0x15, 3, 3, 0, 2, 2, 40]).is_none());
+    }
+}

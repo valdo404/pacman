@@ -143,42 +143,94 @@ impl Comparison {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Condition {
-    Const { value: bool },
-    Not { condition: Box<Condition> },
-    All { conditions: Vec<Condition> },
-    Any { conditions: Vec<Condition> },
+    Const {
+        value: bool,
+    },
+    Not {
+        condition: Box<Condition>,
+    },
+    All {
+        conditions: Vec<Condition>,
+    },
+    Any {
+        conditions: Vec<Condition>,
+    },
     /// `subject == value`
-    Equals { subject: Subject, value: String },
+    Equals {
+        subject: Subject,
+        value: String,
+    },
     /// `subject.indexOf(value) >= 0`
-    Contains { subject: Subject, value: String },
+    Contains {
+        subject: Subject,
+        value: String,
+    },
     /// `subject.indexOf(value) == 0`, `subject.substring(0, n) == value`, ...
-    StartsWith { subject: Subject, value: String },
+    StartsWith {
+        subject: Subject,
+        value: String,
+    },
     /// `subject` ends with `value`
-    EndsWith { subject: Subject, value: String },
+    EndsWith {
+        subject: Subject,
+        value: String,
+    },
     /// `shExpMatch(subject, pattern)`
-    Matches { subject: Subject, pattern: String },
+    Matches {
+        subject: Subject,
+        pattern: String,
+    },
     /// `dnsDomainIs(subject, domain)`
-    DnsDomainIs { subject: Subject, domain: String },
+    DnsDomainIs {
+        subject: Subject,
+        domain: String,
+    },
     /// `localHostOrDomainIs(subject, hostdom)`
-    LocalHostOrDomainIs { subject: Subject, hostdom: String },
+    LocalHostOrDomainIs {
+        subject: Subject,
+        hostdom: String,
+    },
     /// `isPlainHostName(subject)`
-    IsPlainHostName { subject: Subject },
+    IsPlainHostName {
+        subject: Subject,
+    },
     /// `dnsDomainLevels(subject) <comparison> value`
-    DnsDomainLevels { subject: Subject, comparison: Comparison, value: i64 },
+    DnsDomainLevels {
+        subject: Subject,
+        comparison: Comparison,
+        value: i64,
+    },
     /// `isResolvable(subject)`
-    IsResolvable { subject: Subject },
+    IsResolvable {
+        subject: Subject,
+    },
     /// `isInNet(subject, pattern, mask)`
-    InNet { subject: Subject, pattern: String, mask: String },
+    InNet {
+        subject: Subject,
+        pattern: String,
+        mask: String,
+    },
     /// `isInNetEx(subject, prefix)`
-    InNetEx { subject: Subject, prefix: String },
+    InNetEx {
+        subject: Subject,
+        prefix: String,
+    },
     /// `weekdayRange(args...)`
-    WeekdayRange { args: Vec<Arg> },
+    WeekdayRange {
+        args: Vec<Arg>,
+    },
     /// `dateRange(args...)`
-    DateRange { args: Vec<Arg> },
+    DateRange {
+        args: Vec<Arg>,
+    },
     /// `timeRange(args...)`
-    TimeRange { args: Vec<Arg> },
+    TimeRange {
+        args: Vec<Arg>,
+    },
     /// A condition that could not be translated.
-    Opaque { js: String },
+    Opaque {
+        js: String,
+    },
 }
 
 /// One upstream hop.
@@ -215,14 +267,14 @@ pub enum Route {
         hop: Hop,
     },
     /// Extension: go through every hop in order (proxy of proxy).
-    Chain { hops: Vec<Hop> },
+    Chain {
+        hops: Vec<Hop>,
+    },
 }
 
 impl Route {
     pub fn from_proxy_type(proxy: &ProxyType) -> Vec<Route> {
-        let hop = |kind, host: &String, port: &u16| Route::Proxy {
-            hop: Hop { kind, host: host.clone(), port: *port, auth: None },
-        };
+        let hop = |kind, host: &String, port: &u16| Route::Proxy { hop: Hop { kind, host: host.clone(), port: *port, auth: None } };
         match proxy {
             ProxyType::Direct => vec![Route::Direct],
             ProxyType::Generic { host, port } => vec![hop(ProxyKind::Proxy, host, port)],
@@ -242,14 +294,6 @@ impl Route {
             return None;
         }
         ProxyType::from_str(result).map(|p| Route::from_proxy_type(&p))
-    }
-
-    pub fn to_proxy_type(&self) -> Option<ProxyType> {
-        match self {
-            Route::Direct => Some(ProxyType::Direct),
-            Route::Proxy { hop } => Some(hop.to_proxy_type()),
-            Route::Chain { .. } => None,
-        }
     }
 }
 
@@ -377,17 +421,13 @@ impl Condition {
             Condition::EndsWith { subject, value } => subject.value(ctx).ends_with(value.as_str()),
             Condition::Matches { subject, pattern } => builtins::sh_exp_match(&subject.value(ctx), pattern),
             Condition::DnsDomainIs { subject, domain } => builtins::dns_domain_is(&subject.value(ctx), domain),
-            Condition::LocalHostOrDomainIs { subject, hostdom } => {
-                builtins::local_host_or_domain_is(&subject.value(ctx), hostdom)
-            }
+            Condition::LocalHostOrDomainIs { subject, hostdom } => builtins::local_host_or_domain_is(&subject.value(ctx), hostdom),
             Condition::IsPlainHostName { subject } => builtins::is_plain_host_name(&subject.value(ctx)),
             Condition::DnsDomainLevels { subject, comparison, value } => {
                 comparison.holds(builtins::dns_domain_levels(&subject.value(ctx)) as i64, *value)
             }
             Condition::IsResolvable { subject } => builtins::is_resolvable(ctx.resolver, &subject.value(ctx)),
-            Condition::InNet { subject, pattern, mask } => {
-                builtins::is_in_net(ctx.resolver, &subject.value(ctx), pattern, mask)
-            }
+            Condition::InNet { subject, pattern, mask } => builtins::is_in_net(ctx.resolver, &subject.value(ctx), pattern, mask),
             Condition::InNetEx { subject, prefix } => builtins::is_in_net_ex(ctx.resolver, &subject.value(ctx), prefix),
             Condition::WeekdayRange { args } => builtins::weekday_range(ctx.clock, args),
             Condition::DateRange { args } => builtins::date_range(ctx.clock, args),
@@ -510,9 +550,7 @@ impl Condition {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        let join = |conditions: &[Condition], op: &str| {
-            conditions.iter().map(|c| format!("({})", c.to_js())).collect::<Vec<_>>().join(op)
-        };
+        let join = |conditions: &[Condition], op: &str| conditions.iter().map(|c| format!("({})", c.to_js())).collect::<Vec<_>>().join(op);
         match self {
             Condition::Const { value } => value.to_string(),
             Condition::Not { condition } => format!("!({})", condition.to_js()),
@@ -823,7 +861,12 @@ mod tests {
         );
         let node = Node::If { condition: Condition::Const { value: true }.and(plain.clone()), then: direct(), otherwise: direct() };
         assert_eq!(node.simplify(), *direct());
-        let c = Condition::All { conditions: vec![Condition::Const { value: true }, Condition::Not { condition: Box::new(Condition::Not { condition: Box::new(corp.clone()) }) }] };
+        let c = Condition::All {
+            conditions: vec![
+                Condition::Const { value: true },
+                Condition::Not { condition: Box::new(Condition::Not { condition: Box::new(corp.clone()) }) },
+            ],
+        };
         assert_eq!(c.simplify(), corp);
         assert_eq!(plain.clone().or(Condition::Const { value: true }), Condition::Const { value: true });
         assert_eq!(plain.clone().and(Condition::Const { value: false }), Condition::Const { value: false });

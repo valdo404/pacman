@@ -33,32 +33,96 @@ impl Credentials {
     }
 }
 
-/// One way of reaching a target: directly or through a given proxy.
+/// One upstream proxy of a route.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Route {
+pub struct Hop {
     pub proxy: ProxyType,
     pub credentials: Option<Credentials>,
 }
 
+impl Hop {
+    pub fn new(proxy: ProxyType, credentials: Option<Credentials>) -> Self {
+        Self { proxy, credentials }
+    }
+
+    fn address(&self) -> io::Result<(&str, u16)> {
+        match &self.proxy {
+            ProxyType::Http { host, port }
+            | ProxyType::Https { host, port }
+            | ProxyType::Socks4 { host, port }
+            | ProxyType::Socks5 { host, port }
+            | ProxyType::Socks { host, port }
+            | ProxyType::Generic { host, port } => Ok((host, *port)),
+            other => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{other} cannot be a hop"))),
+        }
+    }
+
+    /// HTTP proxies can receive absolute-form requests.
+    fn is_http(&self) -> bool {
+        matches!(self.proxy, ProxyType::Http { .. } | ProxyType::Https { .. } | ProxyType::Generic { .. })
+    }
+}
+
+impl fmt::Display for Hop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.proxy)
+    }
+}
+
+/// One way of reaching a target: directly (no hop), through a proxy, or through
+/// a chain of proxies (proxy of proxy), the first hop being the closest one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub hops: Vec<Hop>,
+}
+
 impl Route {
     pub fn direct() -> Self {
-        Self { proxy: ProxyType::Direct, credentials: None }
+        Self { hops: Vec::new() }
     }
 
     pub fn new(proxy: ProxyType) -> Self {
-        Self { proxy, credentials: None }
+        Self::with_credentials(proxy, None)
     }
 
+    pub fn with_credentials(proxy: ProxyType, credentials: Option<Credentials>) -> Self {
+        match proxy {
+            ProxyType::Direct => Self::direct(),
+            proxy => Self { hops: vec![Hop::new(proxy, credentials)] },
+        }
+    }
+
+    /// A chain of proxies; `DIRECT` hops are meaningless and dropped.
+    pub fn chain(hops: Vec<Hop>) -> Self {
+        Self { hops: hops.into_iter().filter(|h| h.proxy != ProxyType::Direct).collect() }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.hops.is_empty()
+    }
 
     fn key(&self) -> String {
-        self.proxy.to_string()
+        self.to_string()
     }
 }
 
 impl fmt::Display for Route {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.proxy)
+        if self.hops.is_empty() {
+            return f.write_str("DIRECT");
+        }
+        let hops: Vec<String> = self.hops.iter().map(Hop::to_string).collect();
+        f.write_str(&hops.join(" > "))
     }
+}
+
+/// Parses `--upstream-proxy` values: a proxy URL, or a chain of them separated by `>`.
+pub fn parse_route(value: &str, parse_hop: impl Fn(&str) -> Result<Route, String>) -> Result<Route, String> {
+    let mut hops = Vec::new();
+    for part in value.split('>') {
+        hops.extend(parse_hop(part.trim())?.hops);
+    }
+    Ok(Route { hops })
 }
 
 /// How a plain HTTP request has to be written on a stream.
@@ -111,74 +175,78 @@ impl Connector {
         Ok(Box::new(connector.connect(name, io).await?))
     }
 
-    /// Opens a stream to the proxy server itself.
-    async fn open_proxy(&self, host: &str, port: u16, tls: bool) -> io::Result<BoxedIo> {
-        let stream: BoxedIo = Box::new(self.tcp(host, port).await?);
-        if tls {
-            self.tls_with(&self.upstream_tls, stream, host).await
-        } else {
-            Ok(stream)
+    /// Opens a raw byte stream to `host:port` through `route`, hop by hop.
+    pub async fn tunnel(&self, route: &Route, host: &str, port: u16) -> io::Result<BoxedIo> {
+        let Some(first) = route.hops.first() else {
+            return Ok(Box::new(self.tcp(host, port).await?));
+        };
+        let (first_host, first_port) = first.address()?;
+        let mut stream: BoxedIo = Box::new(self.tcp(first_host, first_port).await.map_err(|e| in_hop(e, first))?);
+        for (i, hop) in route.hops.iter().enumerate() {
+            let (next_host, next_port) = match route.hops.get(i + 1) {
+                Some(next) => next.address()?,
+                None => (host, port),
+            };
+            stream = self.through(stream, hop, next_host, next_port).await.map_err(|e| in_hop(e, hop))?;
         }
+        Ok(stream)
     }
 
-    /// Opens a raw byte stream to `host:port` through `route`.
-    pub async fn tunnel(&self, route: &Route, host: &str, port: u16) -> io::Result<BoxedIo> {
-        match &route.proxy {
-            ProxyType::Direct => Ok(Box::new(self.tcp(host, port).await?)),
-            ProxyType::Http { host: ph, port: pp } | ProxyType::Generic { host: ph, port: pp } => {
-                let stream = self.open_proxy(ph, *pp, false).await?;
-                http_connect(stream, host, port, route.credentials.as_ref()).await
+    /// Asks the proxy at the other end of `stream` to connect to `host:port`.
+    async fn through(&self, stream: BoxedIo, hop: &Hop, host: &str, port: u16) -> io::Result<BoxedIo> {
+        let target = (host.trim_start_matches('[').trim_end_matches(']'), port);
+        match &hop.proxy {
+            ProxyType::Http { .. } | ProxyType::Generic { .. } => http_connect(stream, host, port, hop.credentials.as_ref()).await,
+            ProxyType::Https { host: proxy_host, .. } => {
+                let stream = self.tls_with(&self.upstream_tls, stream, proxy_host).await?;
+                http_connect(stream, host, port, hop.credentials.as_ref()).await
             }
-            ProxyType::Https { host: ph, port: pp } => {
-                let stream = self.open_proxy(ph, *pp, true).await?;
-                http_connect(stream, host, port, route.credentials.as_ref()).await
-            }
-            ProxyType::Socks5 { host: ph, port: pp } | ProxyType::Socks { host: ph, port: pp } => {
-                let socket = self.tcp(ph, *pp).await?;
-                let target = (host.trim_start_matches('[').trim_end_matches(']'), port);
-                let stream = match &route.credentials {
+            ProxyType::Socks5 { .. } | ProxyType::Socks { .. } => {
+                let stream = match &hop.credentials {
                     Some(c) => {
-                        tokio_socks::tcp::Socks5Stream::connect_with_password_and_socket(socket, target, &c.username, &c.password)
-                            .await
+                        tokio_socks::tcp::Socks5Stream::connect_with_password_and_socket(stream, target, &c.username, &c.password).await
                     }
-                    None => tokio_socks::tcp::Socks5Stream::connect_with_socket(socket, target).await,
+                    None => tokio_socks::tcp::Socks5Stream::connect_with_socket(stream, target).await,
                 }
                 .map_err(socks_error)?;
                 Ok(Box::new(stream))
             }
-            ProxyType::Socks4 { host: ph, port: pp } => {
-                let socket = self.tcp(ph, *pp).await?;
-                let target = (host.trim_start_matches('[').trim_end_matches(']'), port);
-                let stream = match &route.credentials {
-                    Some(c) => tokio_socks::tcp::Socks4Stream::connect_with_userid_and_socket(socket, target, &c.username).await,
-                    None => tokio_socks::tcp::Socks4Stream::connect_with_socket(socket, target).await,
+            ProxyType::Socks4 { .. } => {
+                let stream = match &hop.credentials {
+                    Some(c) => tokio_socks::tcp::Socks4Stream::connect_with_userid_and_socket(stream, target, &c.username).await,
+                    None => tokio_socks::tcp::Socks4Stream::connect_with_socket(stream, target).await,
                 }
                 .map_err(socks_error)?;
                 Ok(Box::new(stream))
             }
-            ProxyType::ProxyFallbackChain(_) => {
-                Err(io::Error::new(io::ErrorKind::InvalidInput, "nested proxy chains are not supported"))
-            }
+            other => Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{other} cannot be a hop"))),
         }
     }
 
     /// Opens a stream suitable for sending a plain HTTP request to `host:port`.
+    ///
+    /// When the last hop is an HTTP proxy, the request is sent to it in absolute form
+    /// (reaching it through the previous hops); otherwise a tunnel to the target is used.
     pub async fn http_stream(&self, route: &Route, host: &str, port: u16, https: bool) -> io::Result<HttpStream> {
-        match (&route.proxy, https) {
-            (ProxyType::Http { host: ph, port: pp } | ProxyType::Generic { host: ph, port: pp }, false) => {
-                Ok(HttpStream::Proxy(self.open_proxy(ph, *pp, false).await?, route.credentials.clone()))
-            }
-            (ProxyType::Https { host: ph, port: pp }, false) => {
-                Ok(HttpStream::Proxy(self.open_proxy(ph, *pp, true).await?, route.credentials.clone()))
-            }
-            _ => {
-                let stream = self.tunnel(route, host, port).await?;
-                if https {
-                    Ok(HttpStream::Origin(self.tls(stream, host).await?))
-                } else {
-                    Ok(HttpStream::Origin(stream))
+        if let (Some((last, before)), false) = (route.hops.split_last(), https) {
+            if last.is_http() {
+                let (proxy_host, proxy_port) = last.address()?;
+                let mut stream = self.tunnel(&Route { hops: before.to_vec() }, proxy_host, proxy_port).await;
+                if before.is_empty() {
+                    stream = stream.map_err(|e| in_hop(e, last));
                 }
+                let mut stream = stream?;
+                if let ProxyType::Https { .. } = last.proxy {
+                    stream = self.tls_with(&self.upstream_tls, stream, proxy_host).await.map_err(|e| in_hop(e, last))?;
+                }
+                return Ok(HttpStream::Proxy(stream, last.credentials.clone()));
             }
+        }
+        let stream = self.tunnel(route, host, port).await?;
+        if https {
+            Ok(HttpStream::Origin(self.tls(stream, host).await?))
+        } else {
+            Ok(HttpStream::Origin(stream))
         }
     }
 
@@ -191,7 +259,7 @@ impl Connector {
     }
 
     fn record(&self, route: &Route, ok: bool) {
-        if route.proxy == ProxyType::Direct {
+        if route.is_direct() {
             return;
         }
         let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
@@ -241,6 +309,11 @@ impl Connector {
     }
 }
 
+/// Tells which hop of a route failed.
+fn in_hop(e: io::Error, hop: &Hop) -> io::Error {
+    io::Error::new(e.kind(), format!("{hop}: {e}"))
+}
+
 fn socks_error(e: tokio_socks::Error) -> io::Error {
     match e {
         tokio_socks::Error::Io(e) => e,
@@ -280,6 +353,17 @@ pub async fn http_connect(mut stream: BoxedIo, host: &str, port: u16, credential
     }
 }
 
+/// The rustls backend, chosen explicitly: with several backends compiled in
+/// (e.g. through dev-dependencies), rustls cannot pick one by itself.
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// `rustls::ClientConfig::builder()` with [`crypto_provider`].
+pub fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    rustls::ClientConfig::builder_with_provider(crypto_provider()).with_safe_default_protocol_versions().expect("default protocol versions")
+}
+
 fn client_tls_config(insecure: bool) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
@@ -289,7 +373,7 @@ fn client_tls_config(insecure: bool) -> rustls::ClientConfig {
     if roots.is_empty() {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    let mut config = rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+    let mut config = client_config_builder().with_root_certificates(roots).with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     if insecure {
         config.dangerous().set_certificate_verifier(Arc::new(danger::NoVerification::new()));
@@ -308,10 +392,7 @@ mod danger {
 
     impl NoVerification {
         pub fn new() -> Self {
-            let provider = rustls::crypto::CryptoProvider::get_default()
-                .cloned()
-                .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
-            Self(provider.signature_verification_algorithms)
+            Self(super::crypto_provider().signature_verification_algorithms)
         }
     }
 
@@ -382,6 +463,18 @@ mod tests {
         assert_eq!(base64(b"ab"), "YWI=");
     }
 
+    #[test]
+    fn routes() {
+        let route = parse_route("http://u:p@a:3128 > socks5://b", crate::env_proxy::parse_proxy_url).unwrap();
+        assert_eq!(route.to_string(), "HTTP a:3128 > SOCKS5 b:1080");
+        assert_eq!(route.hops[0].credentials.as_ref().unwrap().username, "u");
+        assert!(route.hops[1].credentials.is_none());
+        assert!(parse_route("http://a>ftp://b", crate::env_proxy::parse_proxy_url).is_err());
+        assert_eq!(Route::chain(vec![Hop::new(ProxyType::Direct, None)]), Route::direct());
+        assert_eq!(Route::new(ProxyType::Direct).to_string(), "DIRECT");
+        assert!(Hop::new(ProxyType::Direct, None).address().is_err());
+    }
+
     /// Minimal upstream HTTP proxy that only supports CONNECT, for tests.
     async fn connect_proxy() -> (u16, tokio::task::JoinHandle<Vec<String>>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -427,8 +520,10 @@ mod tests {
         let dead = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
 
         let connector = Connector::new(Duration::from_secs(2), false);
-        let mut working = Route::new(ProxyType::Generic { host: "127.0.0.1".into(), port: proxy_port });
-        working.credentials = Some(Credentials { username: "u".into(), password: "p".into() });
+        let working = Route::with_credentials(
+            ProxyType::Generic { host: "127.0.0.1".into(), port: proxy_port },
+            Some(Credentials { username: "u".into(), password: "p".into() }),
+        );
         let routes = vec![Route::new(ProxyType::Http { host: "127.0.0.1".into(), port: dead }), working.clone()];
 
         let (mut stream, used) = connector.tunnel_any(&routes, "127.0.0.1", echo).await.unwrap();

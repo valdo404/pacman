@@ -6,9 +6,9 @@
 //!   JavaScript runtime when the original script is embedded in the rulebook.
 
 use crate::analysis;
-use crate::grammar::{Context, Outcome, Route, Rulebook};
-use crate::proxy_types::ProxyType;
+use crate::grammar::{self, Context, Outcome, Rulebook};
 use crate::runtime::{Environment, PacRuntime};
+use crate::upstream::{Credentials, Hop, Route};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -16,8 +16,8 @@ type BoxError = Box<dyn Error + Send + Sync>;
 
 #[async_trait::async_trait]
 pub trait PacEngine: Send + Sync {
-    /// Proxies to try, in order.
-    async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<ProxyType>, BoxError>;
+    /// Routes to try, in order.
+    async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<Route>, BoxError>;
     fn name(&self) -> &'static str;
 }
 
@@ -67,8 +67,8 @@ pub struct JsEngine {
 
 #[async_trait::async_trait]
 impl PacEngine for JsEngine {
-    async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<ProxyType>, BoxError> {
-        Ok(self.runtime.find_proxy(url, host).await?)
+    async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<Route>, BoxError> {
+        Ok(self.runtime.find_proxy(url, host).await?.into_iter().map(Route::new).collect())
     }
 
     fn name(&self) -> &'static str {
@@ -101,14 +101,14 @@ impl RulebookEngine {
 
 /// Owned result of a native evaluation.
 enum Native {
-    Routes(Vec<Route>),
+    Routes(Vec<grammar::Route>),
     Invalid(String),
     Indeterminate(String),
 }
 
 #[async_trait::async_trait]
 impl PacEngine for RulebookEngine {
-    async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<ProxyType>, BoxError> {
+    async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<Route>, BoxError> {
         let (book, env) = (self.book.clone(), self.env.clone());
         let (url_owned, host_owned) = (url.to_string(), host.to_string());
         // Conditions may resolve names: keep blocking calls off the reactor.
@@ -123,12 +123,12 @@ impl PacEngine for RulebookEngine {
         })
         .await?;
         match native {
-            Native::Routes(routes) => to_proxy_types(&routes),
+            Native::Routes(routes) => to_routes(&routes, &credentials_from_env),
             Native::Invalid(result) => Err(format!("invalid FindProxyForURL result: {result}").into()),
             Native::Indeterminate(js) => match &self.fallback {
                 Some(runtime) => {
                     tracing::debug!("{url}: `{js}` is decided by the JavaScript runtime");
-                    Ok(runtime.find_proxy(url, host).await?)
+                    Ok(runtime.find_proxy(url, host).await?.into_iter().map(Route::new).collect())
                 }
                 None => Err(format!("cannot decide `{js}` without the original script").into()),
             },
@@ -140,25 +140,52 @@ impl PacEngine for RulebookEngine {
     }
 }
 
-/// Converts grammar routes to the proxies the data plane can use.
-fn to_proxy_types(routes: &[Route]) -> Result<Vec<ProxyType>, BoxError> {
-    let mut proxies = Vec::new();
-    for route in routes {
-        match route.to_proxy_type() {
-            Some(proxy) => proxies.push(proxy),
-            None => tracing::warn!("{route}: proxy chains are not supported by the data plane yet, skipped"),
+/// Credentials named `name` in a rulebook (`auth`), read from `PACMAN_AUTH_<NAME>=user:password`.
+pub fn credentials_from_env(name: &str) -> Option<Credentials> {
+    let variable: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    let value = std::env::var(format!("PACMAN_AUTH_{variable}")).ok()?;
+    let (username, password) = value.split_once(':').unwrap_or((&value, ""));
+    Some(Credentials { username: username.to_string(), password: password.to_string() })
+}
+
+/// Converts grammar routes to the routes of the data plane, chains included.
+///
+/// A route whose credentials are unknown is skipped: the proxy would refuse it anyway.
+fn to_routes(routes: &[grammar::Route], credentials: &dyn Fn(&str) -> Option<Credentials>) -> Result<Vec<Route>, BoxError> {
+    let mut out = Vec::new();
+    'routes: for route in routes {
+        let hops = match route {
+            grammar::Route::Direct => &[][..],
+            grammar::Route::Proxy { hop } => std::slice::from_ref(hop),
+            grammar::Route::Chain { hops } => &hops[..],
+        };
+        let mut chain = Vec::with_capacity(hops.len());
+        for hop in hops {
+            let auth = match &hop.auth {
+                Some(name) => match credentials(name) {
+                    Some(c) => Some(c),
+                    None => {
+                        tracing::warn!("{route}: no credentials named {name:?} (PACMAN_AUTH_*), skipped");
+                        continue 'routes;
+                    }
+                },
+                None => None,
+            };
+            chain.push(Hop::new(hop.to_proxy_type(), auth));
         }
+        out.push(Route::chain(chain));
     }
-    if proxies.is_empty() {
+    if out.is_empty() {
         return Err("no usable route".into());
     }
-    Ok(proxies)
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::builtins::{FixedClock, StaticResolver};
+    use crate::proxy_types::ProxyType;
     use chrono::{FixedOffset, TimeZone};
 
     fn env() -> Environment {
@@ -178,8 +205,8 @@ mod tests {
         function pick(h) { return "SOCKS5 " + h.split(".")[0] + ":1080"; }
     "#;
 
-    fn generic(host: &str, port: u16) -> ProxyType {
-        ProxyType::Generic { host: host.into(), port }
+    fn generic(host: &str, port: u16) -> Route {
+        Route::new(ProxyType::Generic { host: host.into(), port })
     }
 
     #[tokio::test]
@@ -191,11 +218,11 @@ mod tests {
         assert!(!tree.rulebook.as_ref().unwrap().is_static());
 
         for (url, host, expected) in [
-            ("http://intranet/", "intranet", vec![ProxyType::Direct]),
-            ("http://www.example.com/", "www.example.com", vec![generic("resolved", 3128), ProxyType::Direct]),
+            ("http://intranet/", "intranet", vec![Route::direct()]),
+            ("http://www.example.com/", "www.example.com", vec![generic("resolved", 3128), Route::direct()]),
             ("http://nowhere.invalid/", "nowhere.invalid", vec![generic("other", 8080)]),
             // opaque part: decided by the JavaScript fallback
-            ("http://a.opaque.example/", "a.opaque.example", vec![ProxyType::Socks5 { host: "a".into(), port: 1080 }]),
+            ("http://a.opaque.example/", "a.opaque.example", vec![Route::new(ProxyType::Socks5 { host: "a".into(), port: 1080 })]),
         ] {
             assert_eq!(js.engine.find_proxy(url, host).await.unwrap(), expected, "{url}");
             assert_eq!(tree.engine.find_proxy(url, host).await.unwrap(), expected, "{url}");
@@ -209,7 +236,7 @@ mod tests {
         assert_eq!(loaded.engine.name(), "rulebook");
         // no embedded script: the served PAC is generated from the rulebook
         assert!(loaded.script.contains("function FindProxyForURL"));
-        assert_eq!(loaded.engine.find_proxy("http://intranet/", "intranet").await.unwrap(), vec![ProxyType::Direct]);
+        assert_eq!(loaded.engine.find_proxy("http://intranet/", "intranet").await.unwrap(), vec![Route::direct()]);
         // without the script, opaque parts cannot be decided
         assert!(loaded.engine.find_proxy("http://a.opaque.example/", "a.opaque.example").await.is_err());
 
@@ -218,7 +245,7 @@ mod tests {
         assert_eq!(loaded.script, SCRIPT);
         assert_eq!(
             loaded.engine.find_proxy("http://b.opaque.example/", "b.opaque.example").await.unwrap(),
-            vec![ProxyType::Socks5 { host: "b".into(), port: 1080 }]
+            vec![Route::new(ProxyType::Socks5 { host: "b".into(), port: 1080 })]
         );
     }
 
@@ -227,7 +254,7 @@ mod tests {
         let loaded = load(r#"function FindProxyForURL(u, h) { return "BOGUS"; }"#, EngineKind::Tree, env(), 1).unwrap();
         assert!(loaded.engine.find_proxy("http://a/", "a").await.is_err());
         let loaded = load(r#"function FindProxyForURL(u, h) { return null; }"#, EngineKind::Tree, env(), 1).unwrap();
-        assert_eq!(loaded.engine.find_proxy("http://a/", "a").await.unwrap(), vec![ProxyType::Direct]);
+        assert_eq!(loaded.engine.find_proxy("http://a/", "a").await.unwrap(), vec![Route::direct()]);
 
         let chain = Rulebook::from_json(
             r#"{"version":1,"decision":{"node":"return","routes":[
@@ -236,7 +263,25 @@ mod tests {
         )
         .unwrap();
         let loaded = load(&chain.to_json(), EngineKind::Js, env(), 1).unwrap();
-        // chains are skipped until the data plane supports them
-        assert_eq!(loaded.engine.find_proxy("http://a/", "a").await.unwrap(), vec![ProxyType::Direct]);
+        let routes = loaded.engine.find_proxy("http://a/", "a").await.unwrap();
+        assert_eq!(routes.iter().map(Route::to_string).collect::<Vec<_>>(), ["HTTP a:1 > SOCKS5 b:2", "DIRECT"]);
+    }
+
+    #[test]
+    fn credentials_by_name() {
+        let hop = |auth: Option<&str>| grammar::Hop {
+            kind: grammar::ProxyKind::Socks5,
+            host: "s".into(),
+            port: 1080,
+            auth: auth.map(str::to_string),
+        };
+        let routes =
+            vec![grammar::Route::Chain { hops: vec![hop(None), hop(Some("unknown"))] }, grammar::Route::Proxy { hop: hop(Some("corp")) }];
+        let lookup = |name: &str| (name == "corp").then(|| Credentials { username: "u".into(), password: "p".into() });
+        let out = to_routes(&routes, &lookup).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].hops[0].credentials.as_ref().unwrap().username, "u");
+        assert!(to_routes(&routes[..1], &lookup).is_err());
+        assert!(credentials_from_env("pacman test: never set").is_none());
     }
 }

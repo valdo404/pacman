@@ -86,7 +86,7 @@ pub fn parse_proxy_url(value: &str) -> Result<Route, String> {
         let (user, password) = u.split_once(':').unwrap_or((u, ""));
         Credentials { username: percent_decode(user), password: percent_decode(password) }
     });
-    Ok(Route { proxy, credentials })
+    Ok(Route::with_credentials(proxy, credentials))
 }
 
 fn split_host_port(value: &str, default_port: u16) -> Option<(String, u16)> {
@@ -172,8 +172,7 @@ impl NoProxy {
         self.0.iter().any(|entry| match entry {
             NoProxyEntry::Wildcard => true,
             NoProxyEntry::Domain { suffix, port: p } => {
-                p.is_none_or(|p| p == port)
-                    && (host == *suffix || host.ends_with(&format!(".{suffix}")))
+                p.is_none_or(|p| p == port) && (host == *suffix || host.ends_with(&format!(".{suffix}")))
             }
             NoProxyEntry::Network { ip: net, prefix } => match (ip, net) {
                 (Some(IpAddr::V4(ip)), IpAddr::V4(net)) if *prefix <= 32 => {
@@ -197,12 +196,12 @@ mod tests {
     #[test]
     fn proxy_urls() {
         let r = parse_proxy_url("http://user:p%40ss@proxy.corp:3128/").unwrap();
-        assert_eq!(r.proxy, ProxyType::Http { host: "proxy.corp".into(), port: 3128 });
-        assert_eq!(r.credentials, Some(Credentials { username: "user".into(), password: "p@ss".into() }));
-        assert_eq!(parse_proxy_url("proxy.corp:8080").unwrap().proxy, ProxyType::Http { host: "proxy.corp".into(), port: 8080 });
-        assert_eq!(parse_proxy_url("socks5h://s:1081").unwrap().proxy, ProxyType::Socks5 { host: "s".into(), port: 1081 });
-        assert_eq!(parse_proxy_url("https://p").unwrap().proxy, ProxyType::Https { host: "p".into(), port: 443 });
-        assert_eq!(parse_proxy_url("http://[::1]:3128").unwrap().proxy, ProxyType::Http { host: "[::1]".into(), port: 3128 });
+        assert_eq!(r.hops[0].proxy, ProxyType::Http { host: "proxy.corp".into(), port: 3128 });
+        assert_eq!(r.hops[0].credentials, Some(Credentials { username: "user".into(), password: "p@ss".into() }));
+        assert_eq!(parse_proxy_url("proxy.corp:8080").unwrap().hops[0].proxy, ProxyType::Http { host: "proxy.corp".into(), port: 8080 });
+        assert_eq!(parse_proxy_url("socks5h://s:1081").unwrap().hops[0].proxy, ProxyType::Socks5 { host: "s".into(), port: 1081 });
+        assert_eq!(parse_proxy_url("https://p").unwrap().hops[0].proxy, ProxyType::Https { host: "p".into(), port: 443 });
+        assert_eq!(parse_proxy_url("http://[::1]:3128").unwrap().hops[0].proxy, ProxyType::Http { host: "[::1]".into(), port: 3128 });
         assert!(parse_proxy_url("ftp://p:21").is_err());
     }
 
@@ -230,8 +229,8 @@ mod tests {
             _ => None,
         })
         .unwrap();
-        assert_eq!(env.route_for("https", "a.example", 443).unwrap().proxy, ProxyType::Http { host: "secure".into(), port: 3128 });
-        assert_eq!(env.route_for("http", "a.example", 80).unwrap().proxy, ProxyType::Socks5 { host: "s".into(), port: 1080 });
+        assert_eq!(env.route_for("https", "a.example", 443).unwrap().hops[0].proxy, ProxyType::Http { host: "secure".into(), port: 3128 });
+        assert_eq!(env.route_for("http", "a.example", 80).unwrap().hops[0].proxy, ProxyType::Socks5 { host: "s".into(), port: 1080 });
         assert_eq!(env.route_for("http", "printer.local", 80).unwrap(), Route::direct());
         assert_eq!(EnvProxies::default().route_for("http", "a", 80), None);
     }

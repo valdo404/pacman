@@ -2,6 +2,7 @@
 name = "pacman"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.97"
 
 [[bin]]
 name = "pacman"
@@ -84,3 +85,5 @@ pin-project-lite = { workspace = true }
 
 [dev-dependencies]
 proptest = "1.12"
+rcgen = "0.14.11"
+testcontainers = "0.26"

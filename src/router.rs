@@ -6,7 +6,6 @@
 use crate::engine::{self, EngineKind, Loaded};
 use crate::env_proxy::EnvProxies;
 use crate::grammar::Rulebook;
-use crate::proxy_types::ProxyType;
 use crate::runtime::Environment;
 use crate::upstream::{Connector, HttpStream, Route};
 use bytes::Bytes;
@@ -51,10 +50,7 @@ impl Router {
         }
         if let Some(pac) = &self.pac {
             match pac.find_proxy(url, host).await {
-                Ok(proxies) => {
-                    let routes = proxies.into_iter().map(Route::new).collect();
-                    return Decision { routes, origin: Origin::Pac };
-                }
+                Ok(routes) => return Decision { routes, origin: Origin::Pac },
                 // Browsers fall back to a direct connection when the script fails.
                 Err(e) => tracing::warn!("PAC evaluation failed for {url}: {e}; going DIRECT"),
             }
@@ -105,7 +101,7 @@ impl PacSource {
         }
     }
 
-    pub async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<ProxyType>, BoxError> {
+    pub async fn find_proxy(&self, url: &str, host: &str) -> Result<Vec<Route>, BoxError> {
         let loaded = self.loaded();
         loaded.engine.find_proxy(url, host).await
     }
@@ -170,11 +166,8 @@ pub async fn fetch(location: &str, connector: &Connector) -> Result<String, BoxE
         let response = sender.send_request(request).await?;
 
         if response.status().is_redirection() {
-            let location = response
-                .headers()
-                .get(hyper::header::LOCATION)
-                .and_then(|l| l.to_str().ok())
-                .ok_or("redirect without location")?;
+            let location =
+                response.headers().get(hyper::header::LOCATION).and_then(|l| l.to_str().ok()).ok_or("redirect without location")?;
             uri = resolve_redirect(&uri, location)?;
             continue;
         }
@@ -201,6 +194,7 @@ fn resolve_redirect(base: &Uri, location: &str) -> Result<Uri, BoxError> {
 mod tests {
     use super::*;
     use crate::builtins::{FixedClock, StaticResolver};
+    use crate::proxy_types::ProxyType;
     use chrono::{FixedOffset, TimeZone};
 
     fn test_env() -> Environment {
@@ -216,7 +210,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pacman-router-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("proxy.pac");
-        std::fs::write(&path, r#"function FindProxyForURL(url, host) { return isPlainHostName(host) ? "DIRECT" : "PROXY pac.example:3128; DIRECT"; }"#).unwrap();
+        std::fs::write(
+            &path,
+            r#"function FindProxyForURL(url, host) { return isPlainHostName(host) ? "DIRECT" : "PROXY pac.example:3128; DIRECT"; }"#,
+        )
+        .unwrap();
 
         let connector = Connector::new(Duration::from_secs(1), false);
         let pac = PacSource::load(path.to_str().unwrap(), &connector, EngineKind::Js, test_env(), 1).await.unwrap();

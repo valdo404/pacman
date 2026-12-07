@@ -12,6 +12,9 @@ mod runtime;
 mod tunnel;
 mod upstream;
 
+#[cfg(test)]
+mod e2e_tests;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use forwarder::{Forwarder, RoutingForwarder};
 use handler::{handle_request, State};
@@ -73,7 +76,8 @@ struct ServeArgs {
     cert: Option<String>,
     #[arg(short, long)]
     key: Option<String>,
-    /// Send everything to these upstream proxies (in failover order), ignoring PAC and environment
+    /// Send everything to these upstream proxies (in failover order), ignoring PAC and environment.
+    /// `a>b` chains proxies: `b` is reached through `a`
     #[arg(long, value_delimiter = ',')]
     upstream_proxy: Vec<String>,
     /// Do not verify TLS certificates of HTTPS upstream proxies
@@ -169,9 +173,7 @@ impl builtins::Resolver for OverrideResolver {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "pacman=info,pac=info".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "pacman=info,pac=info".into()))
         .with_writer(std::io::stderr)
         .init();
     let result = match Cli::parse().command {
@@ -254,7 +256,12 @@ async fn analyze(args: AnalyzeArgs) -> Result<(), BoxError> {
     let script = router::fetch(&args.pac, &connector).await?;
     let book = analysis::compile_with(&script, &analysis::Options { embed_script: args.embed_script })?;
     for diagnostic in &book.diagnostics {
-        eprintln!("{:?}: {}{}", diagnostic.severity, diagnostic.message, diagnostic.js.as_ref().map(|js| format!(" [{js}]")).unwrap_or_default());
+        eprintln!(
+            "{:?}: {}{}",
+            diagnostic.severity,
+            diagnostic.message,
+            diagnostic.js.as_ref().map(|js| format!(" [{js}]")).unwrap_or_default()
+        );
     }
     let mut routes: Vec<String> = book.decision.routes().iter().map(|r| r.to_string()).collect();
     routes.sort();
@@ -283,7 +290,7 @@ async fn serve(args: ServeArgs) -> Result<(), BoxError> {
     let fixed = if args.upstream_proxy.is_empty() {
         None
     } else {
-        Some(args.upstream_proxy.iter().map(|p| env_proxy::parse_proxy_url(p)).collect::<Result<Vec<_>, _>>()?)
+        Some(args.upstream_proxy.iter().map(|p| upstream::parse_route(p, env_proxy::parse_proxy_url)).collect::<Result<Vec<_>, _>>()?)
     };
     let env = if args.no_env { env_proxy::EnvProxies::default() } else { env_proxy::EnvProxies::from_env()? };
     if !env.is_empty() {
@@ -328,12 +335,7 @@ where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = service_fn(move |req| handle_request(req, state.clone()));
-    if let Err(e) = http1::Builder::new()
-        .preserve_header_case(true)
-        .serve_connection(TokioIo::new(io), service)
-        .with_upgrades()
-        .await
-    {
+    if let Err(e) = http1::Builder::new().preserve_header_case(true).serve_connection(TokioIo::new(io), service).with_upgrades().await {
         tracing::debug!("connection error: {e}");
     }
 }
@@ -341,6 +343,10 @@ where
 async fn serve_plain(addr: SocketAddr, state: Arc<State>) -> Result<(), BoxError> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("HTTP proxy listening on {addr} (PAC for clients: http://{addr}/proxy.pac)");
+    serve_listener(listener, state).await
+}
+
+async fn serve_listener(listener: TcpListener, state: Arc<State>) -> Result<(), BoxError> {
     loop {
         let (stream, _) = listener.accept().await?;
         tokio::spawn(serve_connection(stream, state.clone()));
@@ -350,6 +356,10 @@ async fn serve_plain(addr: SocketAddr, state: Arc<State>) -> Result<(), BoxError
 async fn serve_tls(addr: SocketAddr, acceptor: TlsAcceptor, state: Arc<State>) -> Result<(), BoxError> {
     let listener = TcpListener::bind(addr).await?;
     tracing::info!("HTTPS proxy listening on {addr}");
+    serve_tls_listener(listener, acceptor, state).await
+}
+
+async fn serve_tls_listener(listener: TcpListener, acceptor: TlsAcceptor, state: Arc<State>) -> Result<(), BoxError> {
     loop {
         let (stream, peer) = listener.accept().await?;
         let acceptor = acceptor.clone();
