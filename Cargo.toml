@@ -15,25 +15,25 @@ members = [
 ]
 
 [workspace.dependencies]
-bytes = "1.6.0"
-futures = "0.3.30"
-futures-util = "0.3.30"
-http = "1.1.0"
-http-body-util = "0.1.1"
-hyper = { version = "1.6.0", features = ["full"] }
-tokio = { version = "1.43.0", features = ["full"] }
-rustls = "0.23.21"
-tokio-rustls = "0.26.1"
+bytes = "1.12"
+futures = "0.3.34"
+futures-util = "0.3.34"
+http = "1.6"
+http-body-util = "0.1.5"
+hyper = { version = "1.13", features = ["full"] }
+tokio = { version = "1.54", features = ["full"] }
+rustls = "0.23"
+tokio-rustls = "0.26.6"
 rustls-pemfile = "2.2.0"
-clap = { version = "4.5.24", features = ["derive"] }
-hyper-util = { version = "0.1.10", features = ["full", "client", "http1", "http2"] }
-hyper-tls = "0.6.0"
-boa_engine = "0.20.0"
-boa_parser = "0.20.0"
+clap = { version = "4.6", features = ["derive"] }
+hyper-util = { version = "0.1.21", features = ["full", "client", "http1", "http2"] }
+hyper-tls = "0.6"
+boa_engine = "0.22"
+boa_parser = "0.22"
 tls-parser = "0.12.2"
-tokio-util = { version = "0.7.13", features = ["compat"] }
-pin-project-lite = "0.2.16"
-async-trait = "0.1.75"
+tokio-util = { version = "0.7.20", features = ["compat"] }
+pin-project-lite = "0.2.19"
+async-trait = "0.1.92"
 
 [dependencies]
 bytes = { workspace = true }
@@ -55,4 +55,4 @@ async-trait = { workspace = true }
 tokio-util = { workspace = true }
 hyper-util = { workspace = true }
 pin-project-lite = { workspace = true }
-hyper-http-proxy = "1.0.0"
+hyper-http-proxy = "1.2"

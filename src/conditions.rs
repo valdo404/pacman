@@ -1,7 +1,8 @@
 use boa_engine::ast::Expression;
 use boa_engine::ast::expression::access::{PropertyAccess, PropertyAccessField};
 use boa_engine::ast::expression::Call;
-use boa_engine::ast::expression::literal::Literal;
+use boa_engine::ast::expression::literal::LiteralKind;
+use boa_engine::ast::expression::operator::unary::UnaryOp;
 use boa_engine::ast::expression::operator::Binary;
 use boa_engine::ast::expression::operator::binary::{BinaryOp, LogicalOp, RelationalOp};
 use boa_engine::interner::Interner;
@@ -177,7 +178,9 @@ pub enum PacCondition {
     DateRange(DateSpec, Option<DateSpec>),
     TimeRange(TimeSpec, Option<TimeSpec>),
     IsResolvable(),
-    Boolean(bool)
+    Boolean(bool),
+    UrlMatches(String),
+    Not(Box<PacCondition>),
 }
 
 impl ToJs for PacCondition {
@@ -264,17 +267,77 @@ impl ToJs for PacCondition {
                 "isResolvable(host)".to_string(),
             PacCondition::Boolean(value) =>
                 value.to_string(),
+            PacCondition::UrlMatches(pattern) =>
+                format!("shExpMatch(url, \"{}\")", pattern),
+            PacCondition::Not(inner) =>
+                format!("!({})", inner.to_js()),
         }
     }
+}
+
+/// Returns the string value of a string literal expression.
+fn lit_str(expr: &Expression, interner: &Interner) -> Option<String> {
+    match expr {
+        Expression::Literal(lit) => match lit.kind() {
+            LiteralKind::String(sym) => interner.resolve(*sym).map(|s| s.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Returns the integer value of a numeric literal expression.
+fn lit_int(expr: &Expression) -> Option<i64> {
+    match expr {
+        Expression::Literal(lit) => match lit.kind() {
+            LiteralKind::Int(i) => Some(*i as i64),
+            LiteralKind::Num(n) if n.fract() == 0.0 => Some(*n as i64),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn lit_bool(expr: &Expression) -> Option<bool> {
+    match expr {
+        Expression::Literal(lit) => match lit.kind() {
+            LiteralKind::Bool(b) => Some(*b),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn ident_name(expr: &Expression, interner: &Interner) -> Option<String> {
+    match expr {
+        Expression::Identifier(ident) => interner.resolve(ident.sym()).map(|s| s.to_string()),
+        _ => None,
+    }
+}
+
+/// Matches `<obj>.<method>(...)` and returns `(obj, method, args)`.
+fn method_call<'a>(expr: &'a Expression, interner: &Interner) -> Option<(String, String, &'a [Expression])> {
+    let Expression::Call(call) = expr else { return None };
+    let Expression::PropertyAccess(PropertyAccess::Simple(access)) = call.function() else { return None };
+    let PropertyAccessField::Const(field) = access.field() else { return None };
+    let obj = ident_name(access.target(), interner)?;
+    let method = interner.resolve(field.sym())?.to_string();
+    Some((obj, method, call.args()))
+}
+
+fn u8_in(v: i64, max: i64) -> Option<u8> {
+    (0..=max).contains(&v).then_some(v as u8)
 }
 
 pub fn parse_condition(condition: &Expression, interner: &Interner) -> Option<PacCondition> {
     match condition {
         Expression::Binary(binary) => parse_binary_condition(binary, interner),
         Expression::Call(call_expr) => parse_call_condition(call_expr, interner),
-        Expression::Literal(Literal::Bool(value)) => Some(PacCondition::Boolean(*value)),
-
-        _ => None
+        Expression::Parenthesized(p) => parse_condition(p.expression(), interner),
+        Expression::Unary(u) if u.op() == UnaryOp::Not => {
+            parse_condition(u.target(), interner).map(|c| PacCondition::Not(Box::new(c)))
+        }
+        other => lit_bool(other).map(PacCondition::Boolean),
     }
 }
 
@@ -282,35 +345,16 @@ fn parse_binary_condition(binary: &Binary, interner: &Interner) -> Option<PacCon
     match binary.op() {
         BinaryOp::Logical(LogicalOp::Or) => parse_logical_or(binary, interner),
         BinaryOp::Logical(LogicalOp::And) => parse_logical_and(binary, interner),
-        BinaryOp::Relational(RelationalOp::Equal) => parse_equality(binary, interner),
+        BinaryOp::Relational(RelationalOp::Equal | RelationalOp::StrictEqual) => parse_equality(binary, interner),
         BinaryOp::Relational(RelationalOp::GreaterThanOrEqual) => parse_url_index_of(binary, interner),
-
-        _ => None
+        _ => None,
     }
 }
 
 fn parse_url_index_of(binary: &Binary, interner: &Interner) -> Option<PacCondition> {
-    if let Expression::Call(call) = binary.lhs() {
-        if let Expression::PropertyAccess(prop_access) = call.function() {
-            if let PropertyAccess::Simple(simple_access) = prop_access {
-                if let (Expression::Identifier(obj), PropertyAccessField::Const(field_sym)) =
-                    (&*simple_access.target(), &simple_access.field()) {
-                    let obj_str = interner.resolve_expect(obj.sym()).to_string();
-                    let field_str = interner.resolve_expect(*field_sym).to_string();
-
-                    if obj_str == "url" && field_str == "indexOf" {
-                        if let Expression::Literal(Literal::Int(index_value)) = binary.rhs() {
-                            if *index_value >= 0 {
-                                if let Expression::Literal(Literal::String(text)) = &call.args()[0] {
-                                    let text_str = interner.resolve_expect(*text).to_string();
-                                    return Some(PacCondition::UrlContains(text_str));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let (obj, method, args) = method_call(binary.lhs(), interner)?;
+    if obj == "url" && method == "indexOf" && lit_int(binary.rhs())? >= 0 {
+        return Some(PacCondition::UrlContains(lit_str(args.first()?, interner)?));
     }
     None
 }
@@ -328,366 +372,157 @@ fn parse_logical_and(binary: &Binary, interner: &Interner) -> Option<PacConditio
 }
 
 fn parse_equality(binary: &Binary, interner: &Interner) -> Option<PacCondition> {
-    if let Some(condition) = parse_host_equals(binary, interner) {
-        return Some(condition);
-    }
-    if let Some(condition) = parse_url_protocol(binary, interner) {
-        return Some(condition);
-    }
-    None
+    parse_host_equals(binary, interner).or_else(|| parse_url_protocol(binary, interner))
 }
 
 fn parse_host_equals(binary: &Binary, interner: &Interner) -> Option<PacCondition> {
-    if let Expression::Identifier(ident) = binary.lhs() {
-        let ident_str = interner.resolve_expect(ident.sym()).to_string();
-        if ident_str == "host" {
-            if let Expression::Literal(Literal::String(domain)) = binary.rhs() {
-                let domain = interner.resolve_expect(*domain);
-                return Some(PacCondition::HostEquals(domain.to_string()));
-            }
-        }
+    if ident_name(binary.lhs(), interner)? == "host" {
+        return lit_str(binary.rhs(), interner).map(PacCondition::HostEquals);
     }
     None
 }
 
 fn parse_url_protocol(binary: &Binary, interner: &Interner) -> Option<PacCondition> {
-    if let Expression::Call(call) = binary.lhs() {
-        if let Expression::PropertyAccess(prop_access) = call.function() {
-            if let PropertyAccess::Simple(simple_access) = prop_access {
-                if let (Expression::Identifier(obj), PropertyAccessField::Const(field_sym)) =
-                    (&*simple_access.target(), &simple_access.field()) {
-                    let obj_str = interner.resolve_expect(obj.sym()).to_string();
-                    let field_str = interner.resolve_expect(*field_sym).to_string();
-                    if obj_str == "url" && field_str == "substring" {
-                        let args = call.args();
-                        return parse_url_substring(args, binary.rhs(), interner);
-                    }
-                }
-            }
-        }
+    let (obj, method, args) = method_call(binary.lhs(), interner)?;
+    if obj == "url" && method == "substring" {
+        return parse_url_substring(args, binary.rhs(), interner);
     }
     None
 }
 
 fn parse_url_substring(args: &[Expression], rhs: &Expression, interner: &Interner) -> Option<PacCondition> {
-    if args.len() == 2 {
-        if let Expression::Literal(Literal::Int(length)) = &args[1] {
-            if let Expression::Literal(Literal::String(protocol)) = rhs {
-                let protocol_str = interner.resolve_expect(*protocol).to_string();
-                let length = *length as u32;
-
-                if let Some(protocol) = Protocol::from_str(&protocol_str) {
-                    if length == protocol.length() {
-                        return Some(PacCondition::UrlProtocol(protocol));
-                    }
-                }
-            }
-        }
+    if args.len() != 2 || lit_int(&args[0])? != 0 {
+        return None;
     }
-    None
+    let length = lit_int(&args[1])?;
+    let protocol = Protocol::from_str(&lit_str(rhs, interner)?)?;
+    (length == protocol.length() as i64).then_some(PacCondition::UrlProtocol(protocol))
 }
 
 fn parse_call_condition(call_expr: &Call, interner: &Interner) -> Option<PacCondition> {
-    if let Expression::Identifier(ident) = call_expr.function() {
-        let function_name = interner.resolve_expect(ident.sym()).to_string();
-        let args = call_expr.args();
+    let function_name = ident_name(call_expr.function(), interner)?;
+    let args = call_expr.args();
 
-        match function_name.as_str() {
-            "isPlainHostName" => parse_is_plain_hostname(args),
-            "dnsDomainIs" => parse_dns_domain_is(args, interner),
-            "localHostOrDomainIs" => parse_local_host_or_domain_is(args, interner),
-            "dnsResolve" => parse_dns_resolve(args),
-            "convert_addr" => parse_convert_addr(args, interner),
-            "dnsDomainLevels" => parse_dns_domain_levels(args),
-            "shExpMatch" => parse_sh_exp_match(args, interner),
-            "weekdayRange" => parse_weekday_range(args, interner),
-            "dateRange" => parse_date_range(args, interner),
-            "timeRange" => parse_time_range(args, interner),
-            "isResolvable" => parse_is_resolvable(args),
-            "isInNet" => parse_is_in_net(args, interner),
-            _ => None
-        }
-    } else {
-        None
+    match function_name.as_str() {
+        "isPlainHostName" => single_ident(args).then_some(PacCondition::IsPlainHostName()),
+        "dnsDomainIs" => parse_dns_domain_is(args, interner),
+        "localHostOrDomainIs" => parse_local_host_or_domain_is(args, interner),
+        "dnsResolve" => single_ident(args).then_some(PacCondition::DnsResolve()),
+        "convert_addr" => parse_convert_addr(args, interner),
+        "dnsDomainLevels" => single_ident(args).then_some(PacCondition::DnsDomainLevels()),
+        "shExpMatch" => parse_sh_exp_match(args, interner),
+        "weekdayRange" => parse_weekday_range(args, interner),
+        "dateRange" => parse_date_range(args, interner),
+        "timeRange" => parse_time_range(args, interner),
+        "isResolvable" => single_ident(args).then_some(PacCondition::IsResolvable()),
+        "isInNet" => parse_is_in_net(args, interner),
+        _ => None,
     }
 }
 
+fn single_ident(args: &[Expression]) -> bool {
+    args.len() == 1 && matches!(&args[0], Expression::Identifier(_))
+}
+
 fn parse_dns_domain_is(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
-    if args.len() == 2 {
-        if let (Expression::Identifier(_), Expression::Literal(Literal::String(domain))) = (&args[0], &args[1]) {
-            let domain = interner.resolve_expect(*domain);
-            return Some(PacCondition::DnsDomainIs(domain.to_string()));
-        }
+    if args.len() == 2 && matches!(&args[0], Expression::Identifier(_)) {
+        return lit_str(&args[1], interner).map(PacCondition::DnsDomainIs);
     }
     None
 }
 
 fn parse_local_host_or_domain_is(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
-    if args.len() == 2 {
-        if let (Expression::Identifier(_), Expression::Literal(Literal::String(domain))) = (&args[0], &args[1]) {
-            let domain_str = interner.resolve_expect(*domain);
-            return Some(PacCondition::LocalHostOrDomainIs(domain_str.to_string()));
-        }
+    if args.len() == 2 && matches!(&args[0], Expression::Identifier(_)) {
+        return lit_str(&args[1], interner).map(PacCondition::LocalHostOrDomainIs);
     }
     None
-}
-
-fn parse_dns_resolve(args: &[Expression]) -> Option<PacCondition> {
-    if args.len() == 1 && matches!(&args[0], Expression::Identifier(_)) {
-        Some(PacCondition::DnsResolve())
-    } else {
-        None
-    }
 }
 
 fn parse_convert_addr(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
     if args.len() == 1 {
-        if let Expression::Literal(Literal::String(ipaddr)) = &args[0] {
-            let ip_str = interner.resolve_expect(*ipaddr);
-            return Some(PacCondition::ConvertAddr(ip_str.to_string()));
-        }
+        return lit_str(&args[0], interner).map(PacCondition::ConvertAddr);
     }
     None
-}
-
-fn parse_dns_domain_levels(args: &[Expression]) -> Option<PacCondition> {
-    if args.len() == 1 && matches!(&args[0], Expression::Identifier(_)) {
-        Some(PacCondition::DnsDomainLevels())
-    } else {
-        None
-    }
 }
 
 fn parse_sh_exp_match(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
-    if args.len() == 2 {
-        if let Expression::Literal(Literal::String(pattern)) = &args[1] {
-            let pattern_str = interner.resolve_expect(*pattern);
-            return Some(PacCondition::HostMatches(pattern_str.to_string()));
-        }
+    if args.len() != 2 {
+        return None;
     }
-    None
+    let pattern = lit_str(&args[1], interner)?;
+    match ident_name(&args[0], interner)?.as_str() {
+        "url" => Some(PacCondition::UrlMatches(pattern)),
+        _ => Some(PacCondition::HostMatches(pattern)),
+    }
 }
 
 fn parse_weekday_range(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
     if args.len() >= 2 {
-        if let (Expression::Literal(Literal::String(day1)), Expression::Literal(Literal::String(day2)))
-            = (&args[0], &args[1]) {
-            let day1_str = interner.resolve_expect(*day1).to_string();
-            let day2_str = interner.resolve_expect(*day2).to_string();
-            let weekday1 = Weekday::from_str(&day1_str)?;
-            let weekday2 = Weekday::from_str(&day2_str)?;
-            return Some(PacCondition::WeekdayRange(weekday1, weekday2));
-        }
+        let weekday1 = Weekday::from_str(&lit_str(&args[0], interner)?)?;
+        let weekday2 = Weekday::from_str(&lit_str(&args[1], interner)?)?;
+        return Some(PacCondition::WeekdayRange(weekday1, weekday2));
     }
     None
-}
-
-fn parse_is_resolvable(args: &[Expression]) -> Option<PacCondition> {
-    if args.len() == 1 && matches!(&args[0], Expression::Identifier(_)) {
-        Some(PacCondition::IsResolvable())
-    } else {
-        None
-    }
 }
 
 fn parse_is_in_net(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
     if args.len() == 3 {
-        if let (Expression::Literal(Literal::String(ip)), Expression::Literal(Literal::String(mask)))
-            = (&args[1], &args[2]) {
-            let ip_str = interner.resolve_expect(*ip);
-            let mask_str = interner.resolve_expect(*mask);
-            return Some(PacCondition::IpInNet(ip_str.to_string(), mask_str.to_string()));
-        }
+        let ip = lit_str(&args[1], interner)?;
+        let mask = lit_str(&args[2], interner)?;
+        return Some(PacCondition::IpInNet(ip, mask));
     }
     None
 }
 
-// Individual parse functions for each call type
-fn parse_is_plain_hostname(args: &[Expression]) -> Option<PacCondition> {
-    if args.len() == 1 && matches!(&args[0], Expression::Identifier(_)) {
-        Some(PacCondition::IsPlainHostName())
-    } else {
-        None
-    }
-}
-
 fn parse_date_range(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
-    match args.len() {
+    let month = |e: &Expression| lit_str(e, interner).and_then(|s| Month::from_str(&s));
+    let day = |e: &Expression| lit_int(e).and_then(|d| (1..=31).contains(&d).then_some(d as u8));
+    match args {
+        // dateRange("JUN")
+        [m] => Some(PacCondition::DateRange(DateSpec::Month(month(m)?), None)),
         // dateRange("JAN", "MAR") or dateRange(1, 15)
-        2 => {
-            match (&args[0], &args[1]) {
-                (Expression::Literal(Literal::String(m1)), Expression::Literal(Literal::String(m2))) => {
-                    let month1 = Month::from_str(interner.resolve_expect(*m1).utf8().unwrap())?;
-                    let month2 = Month::from_str(interner.resolve_expect(*m2).utf8().unwrap())?;
-                    Some(PacCondition::DateRange(
-                        DateSpec::Month(month1),
-                        Some(DateSpec::Month(month2))
-                    ))
-                },
-                (Expression::Literal(Literal::Int(d1)), Expression::Literal(Literal::Int(d2))) => {
-                    let day1 = *d1 as u8;
-                    let day2 = *d2 as u8;
-                    if day1 > 31 || day2 > 31 {
-                        return None;
-                    }
-                    Some(PacCondition::DateRange(
-                        DateSpec::Day(day1),
-                        Some(DateSpec::Day(day2))
-                    ))
-                },
-                _ => None
-            }
-        },
-        // dateRange("JUN") - single month
-        1 => {
-            if let Expression::Literal(Literal::String(month)) = &args[0] {
-                let month = Month::from_str(interner.resolve_expect(*month).utf8().unwrap())?;
-                Some(PacCondition::DateRange(
-                    DateSpec::Month(month),
-                    None
-                ))
+        [a, b] => {
+            if lit_str(a, interner).is_some() {
+                Some(PacCondition::DateRange(DateSpec::Month(month(a)?), Some(DateSpec::Month(month(b)?))))
             } else {
-                None
+                Some(PacCondition::DateRange(DateSpec::Day(day(a)?), Some(DateSpec::Day(day(b)?))))
             }
-        },
+        }
         // dateRange("JAN", 1, "DEC", 31)
-        4 => {
-            match (&args[0], &args[1], &args[2], &args[3]) {
-                (
-                    Expression::Literal(Literal::String(m1)),
-                    Expression::Literal(Literal::Int(d1)),
-                    Expression::Literal(Literal::String(m2)),
-                    Expression::Literal(Literal::Int(d2))
-                ) => {
-                    let month1 = Month::from_str(interner.resolve_expect(*m1).utf8().unwrap())?;
-                    let day1 = *d1 as u8;
-                    let month2 = Month::from_str(interner.resolve_expect(*m2).utf8().unwrap())?;
-                    let day2 = *d2 as u8;
-
-                    if day1 > 31 || day2 > 31 {
-                        return None;
-                    }
-
-                    Some(PacCondition::DateRange(
-                        DateSpec::MonthDay { month: month1, day: day1 },
-                        Some(DateSpec::MonthDay { month: month2, day: day2 })
-                    ))
-                },
-                _ => None
-            }
-        },
-        _ => None
+        [m1, d1, m2, d2] => Some(PacCondition::DateRange(
+            DateSpec::MonthDay { month: month(m1)?, day: day(d1)? },
+            Some(DateSpec::MonthDay { month: month(m2)?, day: day(d2)? }),
+        )),
+        _ => None,
     }
 }
 
 fn parse_time_range(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
-    match args.len() {
-        // timeRange(12) - single hour
-        1 => {
-            if let Expression::Literal(Literal::Int(hour)) = args[0] {
-                let hour = hour as u8;
-                if hour > 23 {
-                    return None;
-                }
-                Some(PacCondition::TimeRange(
-                    TimeSpec::Hour(hour),
-                    None
-                ))
-            } else {
-                None
-            }
-        },
-        // timeRange(9, 17) - hour range
-        2 => {
-            match (&args[0], &args[1]) {
-                (Expression::Literal(Literal::Int(h1)), Expression::Literal(Literal::Int(h2))) => {
-                    let hour1 = *h1 as u8;
-                    let hour2 = *h2 as u8;
-                    if hour1 > 23 || hour2 > 23 {
-                        return None;
-                    }
-                    Some(PacCondition::TimeRange(
-                        TimeSpec::Hour(hour1),
-                        Some(TimeSpec::Hour(hour2))
-                    ))
-                },
-                _ => None
-            }
-        },
-
-        // timeRange(9, 30, 17, 45) - hour and minute range
-        4 => {
-            match (&args[0], &args[1], &args[2], &args[3]) {
-                (
-                    Expression::Literal(Literal::Int(h1)),
-                    Expression::Literal(Literal::Int(m1)),
-                    Expression::Literal(Literal::Int(h2)),
-                    Expression::Literal(Literal::Int(m2))
-                ) => {
-                    let hour1 = *h1 as u8;
-                    let min1 = *m1 as u8;
-                    let hour2 = *h2 as u8;
-                    let min2 = *m2 as u8;
-
-                    if hour1 > 23 || hour2 > 23 || min1 > 59 || min2 > 59 {
-                        return None;
-                    }
-
-                    Some(PacCondition::TimeRange(
-                        TimeSpec::HourMinute { hour: hour1, minute: min1 },
-                        Some(TimeSpec::HourMinute { hour: hour2, minute: min2 })
-                    ))
-                },
-                _ => None
-            }
-        },
+    let hour = |e: &Expression| lit_int(e).and_then(|h| u8_in(h, 23));
+    let minute = |e: &Expression| lit_int(e).and_then(|m| u8_in(m, 59));
+    match args {
+        // timeRange(12)
+        [h] => Some(PacCondition::TimeRange(TimeSpec::Hour(hour(h)?), None)),
+        // timeRange(9, 17)
+        [h1, h2] => Some(PacCondition::TimeRange(TimeSpec::Hour(hour(h1)?), Some(TimeSpec::Hour(hour(h2)?)))),
+        // timeRange(9, 30, 17, 45)
+        [h1, m1, h2, m2] => Some(PacCondition::TimeRange(
+            TimeSpec::HourMinute { hour: hour(h1)?, minute: minute(m1)? },
+            Some(TimeSpec::HourMinute { hour: hour(h2)?, minute: minute(m2)? }),
+        )),
         // timeRange(9, 30, 17, 45, "GMT")
-        5 => {
-            match (&args[0], &args[1], &args[2], &args[3], &args[4]) {
-                (
-                    Expression::Literal(Literal::Int(h1)),
-                    Expression::Literal(Literal::Int(m1)),
-                    Expression::Literal(Literal::Int(h2)),
-                    Expression::Literal(Literal::Int(m2)),
-                    Expression::Literal(Literal::String(tz))
-                ) => {
-                    let timezone = interner.resolve_expect(*tz);
-                    if timezone.utf8().unwrap() != "GMT" {
-                        return None;
-                    }
-
-                    let hour1 = *h1 as u8;
-                    let min1 = *m1 as u8;
-                    let hour2 = *h2 as u8;
-                    let min2 = *m2 as u8;
-
-                    if hour1 > 23 || hour2 > 23 || min1 > 59 || min2 > 59 {
-                        return None;
-                    }
-
-                    Some(PacCondition::TimeRange(
-                        TimeSpec::Gmt(HourMinute { hour: hour1, minute: min1 }),
-                        Some(TimeSpec::Gmt(HourMinute { hour: hour2, minute: min2 }))
-                    ))
-                },
-                _ => None
+        [h1, m1, h2, m2, tz] => {
+            if lit_str(tz, interner)? != "GMT" {
+                return None;
             }
-        },
-        _ => None
-    }
-}
-
-#[allow(dead_code)]
-fn parse_url_contains(args: &[Expression], interner: &Interner) -> Option<PacCondition> {
-    if args.len() == 1 {
-        if let Expression::Literal(Literal::String(text)) = &args[0] {
-            let text_str = interner.resolve_expect(*text);
-            return Some(PacCondition::UrlContains(text_str.to_string()));
+            Some(PacCondition::TimeRange(
+                TimeSpec::Gmt(HourMinute { hour: hour(h1)?, minute: minute(m1)? }),
+                Some(TimeSpec::Gmt(HourMinute { hour: hour(h2)?, minute: minute(m2)? })),
+            ))
         }
+        _ => None,
     }
-    None
 }
-
 
 #[cfg(test)]
 mod condition_tests {
@@ -704,11 +539,12 @@ mod condition_tests {
             .parse_script(&Scope::new_global(), &mut interner)
             .expect("Failed to parse condition");
 
-        if let StatementListItem::Statement(Statement::Expression(expr)) =
-            &parse_result.statements().statements()[0] {
-            parse_condition(expr, &interner)
-        } else {
-            panic!("Expected expression statement");
+        match &parse_result.statements().statements()[0] {
+            StatementListItem::Statement(statement) => match statement.as_ref() {
+                Statement::Expression(expr) => parse_condition(expr, &interner),
+                _ => panic!("Expected expression statement"),
+            },
+            _ => panic!("Expected expression statement"),
         }
     }
 

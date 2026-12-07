@@ -9,8 +9,8 @@ pub trait ToJs {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PacExpression {
     Proxy(ProxyType),
-    Condition(Box<PacCondition>, Box<PacExpression>, Option<Box<PacExpression>>), // condition, if_branch, else_branch
-    Chain(Vec<PacExpression>), // handle multiple expressions
+    /// condition, if branch, optional else branch (`None`: falls through, i.e. no proxy decision)
+    Condition(Box<PacCondition>, Box<PacExpression>, Option<Box<PacExpression>>),
 }
 
 impl ToJs for PacExpression {
@@ -23,13 +23,6 @@ impl ToJs for PacExpression {
                     js.push_str(&format!(" else {{ {} }}", else_expr.to_js()));
                 }
                 js
-            },
-            PacExpression::Chain(expressions) => {
-                expressions
-                    .into_iter()
-                    .map(|expr| expr.to_js())
-                    .collect::<Vec<_>>()
-                    .join("; \n")
             }
         }
     }

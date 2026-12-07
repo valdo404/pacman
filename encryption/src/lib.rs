@@ -60,7 +60,7 @@ impl EncryptionLayer {
     ///
     /// # Examples
     /// ```
-    /// let encryption = EncryptionLayer::new(3);
+    /// let encryption = encryption::EncryptionLayer::new(3);
     /// ```
     pub fn new(shift: u8) -> Self {
         Self { shift }

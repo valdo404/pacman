@@ -21,14 +21,17 @@ impl ToJs for ProxyType {
 impl ProxyType {
     pub fn from_str(proxy_str: &str) -> Option<Self> {
         if proxy_str.contains(';') {
-            return Some(ProxyType::ProxyFallbackChain(
-                proxy_str
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .filter_map(ProxyType::from_single_str)
-                    .collect()
-            ));
+            let chain = proxy_str
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ProxyType::from_single_str)
+                .collect::<Option<Vec<_>>>()?;
+            return match chain.len() {
+                0 => None,
+                1 => chain.into_iter().next(),
+                _ => Some(ProxyType::ProxyFallbackChain(chain)),
+            };
         }
         ProxyType::from_single_str(proxy_str)
     }
@@ -38,19 +41,18 @@ impl ProxyType {
 
         match parts.as_slice() {
             // Direct case
-            ["DIRECT"] => Some(ProxyType::Direct),
+            [direct] if direct.eq_ignore_ascii_case("DIRECT") => Some(ProxyType::Direct),
 
             // Proxy cases with host:port
             [proxy_type, addr] => {
-                let addr_parts: Vec<&str> = addr.split(':').collect();
-                if addr_parts.len() != 2 {
+                let (host, port) = addr.rsplit_once(':')?;
+                let port = port.parse::<u16>().ok()?;
+                if !is_valid_host(host) {
                     return None;
                 }
+                let host = host.to_string();
 
-                let host = addr_parts[0].to_string();
-                let port = addr_parts[1].parse::<u16>().ok()?;
-
-                match *proxy_type {
+                match proxy_type.to_ascii_uppercase().as_str() {
                     "HTTP" => Some(ProxyType::Http { host, port }),
                     "HTTPS" => Some(ProxyType::Https { host, port }),
                     "SOCKS4" => Some(ProxyType::Socks4 { host, port }),
@@ -84,6 +86,17 @@ impl ProxyType {
     }
 }
 
+/// Accepts DNS names, IPv4 addresses and bracketed IPv6 addresses.
+fn is_valid_host(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .split('.')
+            .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+}
 
 #[cfg(test)]
 mod proxy_parsing_tests {

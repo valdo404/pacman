@@ -35,10 +35,12 @@ mod tests {
     use std::convert::Infallible;
 
     #[tokio::test]
+    #[ignore = "needs a local proxy on 127.0.0.1:8080 and internet access"]
     async fn test_proxy_forwarding() {
         let proxy = ProxyForwarder::new(
             "http://127.0.0.1:8080".parse().unwrap(),
-            HeaderMap::new()
+            HeaderMap::new(),
+            false,
         );
 
         // Create an empty body that implements Body trait

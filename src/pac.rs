@@ -1,197 +1,173 @@
-use crate::conditions::{parse_condition, PacCondition};
+//! Static analysis of PAC scripts.
+//!
+//! Translates the `FindProxyForURL` function of a PAC script into a
+//! [`PacExpression`] decision tree. Only a declarative subset of JavaScript is
+//! supported (if / else chains, returns of string literals and the well-known
+//! PAC predicates). Scripts relying on variables, loops or arbitrary code are
+//! rejected with [`AnalysisError::Unsupported`]: they can still be executed by
+//! the runtime evaluator in [`crate::runtime`].
+
+use crate::conditions::parse_condition;
 use crate::logic::PacExpression;
-use crate::proxy_types::ProxyType;
-use boa_engine::ast::expression::literal::Literal;
+use boa_engine::ast::declaration::Declaration;
+use boa_engine::ast::expression::literal::LiteralKind;
+use boa_engine::ast::scope::Scope;
 use boa_engine::ast::statement::{If, Return};
-use boa_engine::ast::{Declaration, Expression, Script, Statement, StatementList, StatementListItem};
+use boa_engine::ast::{Expression, Statement, StatementListItem};
 use boa_engine::interner::Interner;
+use boa_parser::{Parser, Source};
+use std::fmt;
 
-#[allow(dead_code)]
-fn build_pac_expression(script: Script, interner: &Interner) -> Option<PacExpression> {
-    for statement_item in script.statements().iter() {
-        match statement_item {
-            StatementListItem::Declaration(dec) => {
-                return process_find_proxy(dec, interner);
-            }
-            StatementListItem::Statement(_) => {
-                return None;
+#[derive(Debug, Clone, PartialEq)]
+pub enum AnalysisError {
+    Syntax(String),
+    MissingFindProxyForURL,
+    Unsupported(String),
+}
+
+impl fmt::Display for AnalysisError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AnalysisError::Syntax(e) => write!(f, "syntax error: {e}"),
+            AnalysisError::MissingFindProxyForURL => write!(f, "no FindProxyForURL function found"),
+            AnalysisError::Unsupported(what) => write!(f, "not statically analyzable: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for AnalysisError {}
+
+type Result<T> = std::result::Result<T, AnalysisError>;
+
+/// Parses a PAC script and builds the decision tree of `FindProxyForURL`.
+pub fn analyze(source: &str) -> Result<PacExpression> {
+    let mut interner = Interner::default();
+    let script = Parser::new(Source::from_bytes(source.as_bytes()))
+        .parse_script(&Scope::new_global(), &mut interner)
+        .map_err(|e| AnalysisError::Syntax(e.to_string()))?;
+
+    for item in script.statements().statements() {
+        if let StatementListItem::Declaration(decl) = item {
+            if let Declaration::FunctionDeclaration(function) = decl.as_ref() {
+                if interner.resolve(function.name().sym()).map(|n| n.to_string()).as_deref()
+                    == Some("FindProxyForURL")
+                {
+                    let statements = flatten(function.body().statements())?;
+                    return sequence(&statements, &interner)?
+                        .ok_or_else(|| AnalysisError::Unsupported("FindProxyForURL may not return".into()));
+                }
             }
         }
     }
-    None
+    Err(AnalysisError::MissingFindProxyForURL)
 }
 
-#[allow(dead_code)]
-fn process_statement_list(statement_list: &StatementList, interner: &Interner) -> Option<PacExpression> {
-    let mut expressions = Vec::new();
-
-    for statement_item in statement_list.statements().iter() {
-        match statement_item {
-            StatementListItem::Statement(statement) => {
-                if let Some(expr) = process_statement(statement, interner) {
-                    expressions.push(expr);
-                }
-            }
+/// Keeps only statements; declarations (`var`, nested functions, ...) are not supported.
+fn flatten(items: &[StatementListItem]) -> Result<Vec<&Statement>> {
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            StatementListItem::Statement(statement) => match statement.as_ref() {
+                Statement::Empty => {}
+                Statement::Block(block) => out.extend(flatten(block.statement_list().statements())?),
+                other => out.push(other),
+            },
             StatementListItem::Declaration(_) => {
-                return None;
+                return Err(AnalysisError::Unsupported("declarations inside FindProxyForURL".into()))
             }
         }
     }
+    Ok(out)
+}
 
-    match expressions.len() {
-        0 => None,
-        1 => expressions.pop(),
-        _ => Some(PacExpression::Chain(expressions)),
+/// Translates a statement sequence. `None` means control may fall through the end.
+fn sequence(statements: &[&Statement], interner: &Interner) -> Result<Option<PacExpression>> {
+    let Some((first, rest)) = statements.split_first() else {
+        return Ok(None);
+    };
+    match first {
+        Statement::Return(ret) => parse_return(ret, interner).map(Some),
+        Statement::If(if_stmt) => parse_if(if_stmt, rest, interner).map(Some),
+        Statement::Block(block) => {
+            let mut all = flatten(block.statement_list().statements())?;
+            all.extend_from_slice(rest);
+            sequence(&all, interner)
+        }
+        Statement::Empty => sequence(rest, interner),
+        other => Err(AnalysisError::Unsupported(format!("statement {:?}", discriminant_name(other)))),
     }
 }
 
-#[allow(dead_code)]
-fn process_statement(statement: &Statement, interner: &Interner) -> Option<PacExpression> {
+fn branch(statement: &Statement, interner: &Interner) -> Result<Option<PacExpression>> {
+    let items = [statement];
+    let flat = match statement {
+        Statement::Block(block) => flatten(block.statement_list().statements())?,
+        _ => items.to_vec(),
+    };
+    sequence(&flat, interner)
+}
+
+fn parse_if(if_stmt: &If, rest: &[&Statement], interner: &Interner) -> Result<PacExpression> {
+    let condition = parse_condition(if_stmt.cond(), interner)
+        .ok_or_else(|| AnalysisError::Unsupported("condition".into()))?;
+    let otherwise = match if_stmt.else_node() {
+        Some(else_stmt) => match branch(else_stmt, interner)? {
+            Some(expr) => Some(expr),
+            None => sequence(rest, interner)?,
+        },
+        None => sequence(rest, interner)?,
+    };
+    let then = match branch(if_stmt.body(), interner)? {
+        Some(expr) => expr,
+        None => return Err(AnalysisError::Unsupported("if branch without return".into())),
+    };
+    Ok(PacExpression::Condition(Box::new(condition), Box::new(then), otherwise.map(Box::new)))
+}
+
+fn parse_return(ret: &Return, interner: &Interner) -> Result<PacExpression> {
+    let unsupported = || AnalysisError::Unsupported("return value must be a string literal".into());
+    match ret.target() {
+        Some(Expression::Literal(lit)) => match lit.kind() {
+            LiteralKind::String(sym) => {
+                let value = interner.resolve(*sym).ok_or_else(unsupported)?.to_string();
+                PacExpression::from_proxy_string(&value)
+                    .ok_or_else(|| AnalysisError::Unsupported(format!("proxy string {value:?}")))
+            }
+            _ => Err(unsupported()),
+        },
+        _ => Err(unsupported()),
+    }
+}
+
+fn discriminant_name(statement: &Statement) -> &'static str {
     match statement {
-        Statement::If(if_stmt) => parse_if_method(interner, &if_stmt),
-        Statement::Return(return_stmt) => parse_return(interner, return_stmt),
-        _ => None,
+        Statement::Var(_) => "var",
+        Statement::Expression(_) => "expression",
+        Statement::Switch(_) => "switch",
+        Statement::Throw(_) => "throw",
+        Statement::Try(_) => "try",
+        Statement::Labelled(_) => "label",
+        Statement::Break(_) | Statement::Continue(_) => "break/continue",
+        Statement::ForLoop(_) | Statement::ForInLoop(_) | Statement::ForOfLoop(_)
+        | Statement::WhileLoop(_) | Statement::DoWhileLoop(_) => "loop",
+        _ => "other",
     }
-}
-
-#[allow(dead_code)]
-fn parse_return(interner: &Interner, return_stmt: &Return) -> Option<PacExpression> {
-    if let Some(expr) = return_stmt.target().clone() {
-        if let Expression::Literal(literal) = expr {
-            if let Literal::String(proxy_string) = literal {
-                let resolved_proxy_string = interner.resolve(*proxy_string)?.utf8().unwrap();
-                PacExpression::from_proxy_string(&resolved_proxy_string)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-}
-
-#[allow(dead_code)]
-fn parse_if_method(interner: &Interner, if_stmt: &&If) -> Option<PacExpression> {
-    let condition = parse_condition(&if_stmt.cond(), interner)?;
-
-    let body = if let Statement::Block(block) = if_stmt.body() {
-       process_statement_list(block.statement_list(), interner)
-    } else if let Statement::Return(return_statement) = if_stmt.body() {
-        parse_return(interner, return_statement)
-    } else {
-        process_statement_list(
-            &StatementList::new(vec![
-                StatementListItem::Statement(if_stmt.body().clone())
-            ].into_boxed_slice(),
-                                false),
-            interner)
-    };
-
-    // Handle else branch if it exists
-    let complete_expression = if let Some(else_stmt) = if_stmt.else_node() {
-        let else_body = match else_stmt {
-            Statement::Block(block) => {
-                process_statement_list(block.statement_list(), interner)
-            }
-            Statement::Return(return_stmt) => {
-                parse_return(interner, return_stmt)
-            }
-            _ => process_statement_list(
-                &StatementList::new(vec![
-                    StatementListItem::Statement(else_stmt.clone())
-                ].into_boxed_slice(),
-                                    false),
-                interner)
-        };
-
-        PacExpression::Condition(Box::new(condition), Box::new(body.unwrap()), Some(Box::new(else_body.unwrap())))
-    } else {
-        PacExpression::Condition(Box::new(condition), Box::new(body.unwrap()), None)
-    };
-
-    Some(complete_expression)
-}
-
-#[allow(dead_code)]
-fn parse_find_proxy_body(statement_list: &StatementList, interner: &Interner) -> PacExpression {
-    let mut current_expression = PacExpression::Proxy(ProxyType::Direct);
-
-    for statement_item in statement_list.statements().iter() {
-        match statement_item {
-            StatementListItem::Statement(statement) => {
-
-                if let Some(expr) = process_statement(statement, interner) {
-                    current_expression = build_nested_condition(current_expression, expr);
-                }
-            }
-            _ => {} // Ignore other types of statement list items
-        }
-    }
-
-    current_expression
-}
-
-#[allow(dead_code)]
-fn build_nested_condition(current: PacExpression, new_expr: PacExpression) -> PacExpression {
-    // Create nested conditions or chain expressions
-    match current {
-        PacExpression::Condition(condition, if_branch, None) => {
-            // If current expression is an incomplete condition, complete it
-            PacExpression::Condition(condition, if_branch, Some(Box::new(new_expr)))
-        },
-        PacExpression::Condition(condition, if_branch, Some(else_branch)) => {
-            // If current condition is already complete, nest further
-            PacExpression::Condition(
-                condition,
-                if_branch,
-                Some(Box::new(build_nested_condition(*else_branch, new_expr)))
-            )
-        },
-        _ => {
-            // For other cases, create a new condition
-            PacExpression::Condition(
-                Box::new(PacCondition::Boolean(true)),
-                Box::new(current),
-                Some(Box::new(new_expr))
-            )
-        }
-    }
-}
-
-#[allow(dead_code)]
-fn process_find_proxy(declaration: &Declaration, interner: &Interner) -> Option<PacExpression> {
-    if let Declaration::FunctionDeclaration(function_decl) = declaration {
-        if let Some(function_name) = interner.resolve(function_decl.name().sym()) {
-            if function_name.utf8().unwrap() == "FindProxyForURL" {
-                return process_statement_list(function_decl.body().statement_list(), interner);
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
-mod to_js_tests {
-
-}
-
-#[cfg(test)]
-mod pac_files_test {
+mod tests {
     use super::*;
     use crate::conditions::{PacCondition, Protocol};
     use crate::logic::ToJs;
-    use boa_engine::ast::scope::Scope;
-    use boa_engine::{Context, JsString, JsValue, NativeFunction};
-    use boa_parser::{Parser, Source};
+    use crate::proxy_types::ProxyType;
+
+    fn generic(host: &str, port: u16) -> ProxyType {
+        ProxyType::Generic { host: host.to_string(), port }
+    }
 
     #[test]
-    fn test_company_pac_file() {
-        let mut interner = Interner::default();
-
-        // Define the PAC file content
-        let pac_content = r#"
+    fn company_pac_file() {
+        let pac = r#"
             function FindProxyForURL(url, host)
             {
                 if (isPlainHostName(host) || dnsDomainIs(host, ".company.com"))
@@ -200,155 +176,45 @@ mod pac_files_test {
                     return "PROXY myproxy.company.com:8080; DIRECT";
             }
         "#;
-
-        // Parse the PAC file using boa engine
-        let source = Source::from_bytes(pac_content.as_bytes());
-        let parse_result = Parser::new(source)
-            .parse_script(&Scope::new_global(), &mut interner)
-            .expect("Failed to parse PAC file");
-
-        // Process the AST
-        let pac_expression: PacExpression = build_pac_expression(parse_result, &interner).unwrap();
-        println!("PacExpression:\n{:#?}", pac_expression);
-        // Verify the structure
-        match pac_expression {
-            PacExpression::Condition(condition, if_branch, Some(else_branch)) => {
-                // Verify the condition is an OR of isPlainHostName and dnsDomainIs
-                match *condition {
-                    PacCondition::Or(c1, c2) => {
-                        assert!(matches!(*c1, PacCondition::IsPlainHostName()));
-                        assert!(matches!(*c2, PacCondition::DnsDomainIs(ref domain)
-                            if domain == ".company.com"));
-                    }
-                    _ => panic!("Expected Or condition"),
-                }
-
-                // Verify the if branch returns DIRECT
-                assert!(matches!(*if_branch, PacExpression::Proxy(ProxyType::Direct)));
-
-                // Verify the else branch returns the proxy chain
-                match *else_branch {
-                    PacExpression::Proxy(ProxyType::ProxyFallbackChain(ref chain)) => {
-                        assert_eq!(chain.len(), 2);
-                        assert!(matches!(
-                            &chain[0],
-                            ProxyType::Generic { host, port }
-                            if host == "myproxy.company.com" && *port == 8080
-                        ));
-                    }
-                    _ => panic!("Expected proxy chain in else branch"),
-                }
-            }
-            _ => panic!("Expected Condition with else branch"),
-        }
+        let expr = analyze(pac).unwrap();
+        let PacExpression::Condition(condition, then, Some(otherwise)) = expr else {
+            panic!("expected a condition with else branch");
+        };
+        assert_eq!(
+            *condition,
+            PacCondition::Or(
+                Box::new(PacCondition::IsPlainHostName()),
+                Box::new(PacCondition::DnsDomainIs(".company.com".into()))
+            )
+        );
+        assert_eq!(*then, PacExpression::Proxy(ProxyType::Direct));
+        assert_eq!(
+            *otherwise,
+            PacExpression::Proxy(ProxyType::ProxyFallbackChain(vec![generic("myproxy.company.com", 8080), ProxyType::Direct]))
+        );
     }
 
     #[test]
-    fn test_pac_file_with_blocks() {
-        let mut interner = Interner::default();
-
-        let pac_content = r#"
-        function FindProxyForURL(url, host)
-        {
+    fn blocks_are_equivalent_to_single_statements() {
+        let with_blocks = r#"
+        function FindProxyForURL(url, host) {
             if (isPlainHostName(host) || dnsDomainIs(host, ".company.com")) {
                 return "DIRECT";
             } else {
                 return "PROXY myproxy.company.com:8080; DIRECT";
             }
-        }
-    "#;
-
-        let source = Source::from_bytes(pac_content.as_bytes());
-        let parse_result = Parser::new(source)
-            .parse_script(&Scope::new_global(), &mut interner)
-            .expect("Failed to parse PAC file");
-
-        let pac_expression = build_pac_expression(parse_result, &interner).unwrap();
-
-        match pac_expression {
-            PacExpression::Condition(_, if_branch, Some(else_branch)) => {
-                assert!(matches!(*if_branch, PacExpression::Proxy(ProxyType::Direct)));
-
-                match *else_branch {
-                    PacExpression::Proxy(ProxyType::ProxyFallbackChain(ref chain)) => {
-                        assert_eq!(chain.len(), 2);
-                        assert!(matches!(
-                        &chain[0],
-                        ProxyType::Generic { host, port }
-                        if host == "myproxy.company.com" && *port == 8080
-                    ));
-                    }
-                    _ => panic!("Expected proxy chain in else branch"),
-                }
-            }
-            _ => panic!("Expected Condition with else branch"),
-        }
+        }"#;
+        let without = r#"
+        function FindProxyForURL(url, host) {
+            if (isPlainHostName(host) || dnsDomainIs(host, ".company.com")) return "DIRECT";
+            return "PROXY myproxy.company.com:8080; DIRECT";
+        }"#;
+        assert_eq!(analyze(with_blocks).unwrap(), analyze(without).unwrap());
     }
 
     #[test]
-    fn test_call_pac_file_with_multiple_conditions() {
-        let pac_content = r#"
-function FindProxyForURL(url, host)
-{
-    if (isInNet(host, "10.0.1.0", "255.255.255.0")) {
-        return "DIRECT";
-    } else if (url.substring(0, 5) == "http:") {
-        return "PROXY 10.0.1.1:3128";
-    } else if (url.substring(0, 6) == "https:") {
-        return "PROXY 10.0.1.1:3128";
-    } else {
-        return "DIRECT";
-    }
-};
-"#;
-
-        let source = Source::from_bytes(pac_content.as_bytes());
-        let mut context = Context::default();
-        register_globals(&mut context);
-
-        context.eval(Source::from_bytes(pac_content)).unwrap();
-
-        match context.eval(Source::from_bytes(r#"FindProxyForURL("http://www.google.com/","10.2.1.0")"#)) {
-            Ok(res) => {
-                println!(
-                    "{}",
-                    res.to_string(&mut context).unwrap().to_std_string_escaped()
-                );
-            }
-            Err(e) => {
-                // Pretty print the error
-                eprintln!("Uncaught {e}");
-            }
-        };
-    }
-
-    fn register_globals(context: &mut Context) {
-        context
-            .register_global_callable(
-                JsString::from("isInNet"),
-                0,
-                NativeFunction::from_copy_closure(move |values, list, context| {
-                    let host = list.get(0).unwrap().as_string().unwrap().to_std_string_escaped();
-                    let network = list.get(1).unwrap().as_string().unwrap().to_std_string_escaped();
-                    let mask = list.get(2).unwrap().as_string().unwrap().to_std_string_escaped();
-
-                    let result = is_in_net(host.as_str(), network.as_str(), mask.as_str());
-                    Ok(JsValue::from(result))
-                }),
-            )
-            .unwrap();
-    }
-
-    fn is_in_net(host: &str, network: &str, mask: &str) -> bool {
-        // Implement the actual `isInNet` logic here
-        host.starts_with("10.0.1.")
-    }
-
-    #[test]
-    fn test_pac_file_with_multiple_conditions() {
-        let mut interner = Interner::default();
-
-        let pac_content = r#"
+    fn else_if_chain() {
+        let pac = r#"
     function FindProxyForURL(url, host)
     {
         if (isInNet(host, "10.0.1.0", "255.255.255.0")) {
@@ -362,74 +228,29 @@ function FindProxyForURL(url, host)
         }
     }
 "#;
-
-        let source = Source::from_bytes(pac_content.as_bytes());
-        let parse_result = Parser::new(source)
-            .parse_script(&Scope::new_global(), &mut interner)
-            .expect("Failed to parse PAC file");
-
-        let pac_expression = build_pac_expression(parse_result, &interner).unwrap();
-        println!("PacExpression JS:\n{}", pac_expression.to_js());
-
-        // Verify the structure of the PAC expression
-        match pac_expression {
-            PacExpression::Condition(first_condition, first_branch, Some(second_branch)) => {
-                // Check first condition (isInNet)
-                assert!(matches!(
-                *first_condition,
-                PacCondition::IpInNet(ref network, ref mask)
-                if network == "10.0.1.0" && mask == "255.255.255.0"
-            ));
-                assert!(matches!(*first_branch, PacExpression::Proxy(ProxyType::Direct)));
-
-                // Check second (nested) condition
-                match *second_branch {
-                    PacExpression::Condition(nested_condition, http_branch, Some(https_branch)) => {
-                        // Check HTTP condition
-                        assert!(matches!(
-                        *nested_condition,
-                        PacCondition::UrlProtocol(Protocol::Http)
-                    ));
-                        assert!(matches!(
-                        *http_branch,
-                        PacExpression::Proxy(ProxyType::Generic { ref host, port })
-                        if host == "10.0.1.1" && port == 3128
-                    ));
-
-                        // Check HTTPS condition
-                        match *https_branch {
-                            PacExpression::Condition(https_nested_condition, https_proxy_branch, Some(default_branch)) => {
-                                assert!(matches!(
-                                *https_nested_condition,
-                                PacCondition::UrlProtocol(Protocol::Https)
-                            ));
-                                assert!(matches!(
-                                *https_proxy_branch,
-                                PacExpression::Proxy(ProxyType::Generic { ref host, port })
-                                if host == "10.0.1.1" && port == 3128
-                            ));
-
-                                // Check default DIRECT branch
-                                assert!(matches!(
-                                *default_branch,
-                                PacExpression::Proxy(ProxyType::Direct)
-                            ));
-                            }
-                            _ => panic!("Expected nested HTTPS condition"),
-                        }
-                    }
-                    _ => panic!("Expected nested condition for HTTP/HTTPS"),
-                }
-            }
-            _ => panic!("Expected complex nested condition structure"),
-        }
+        let expected = PacExpression::Condition(
+            Box::new(PacCondition::IpInNet("10.0.1.0".into(), "255.255.255.0".into())),
+            Box::new(PacExpression::Proxy(ProxyType::Direct)),
+            Some(Box::new(PacExpression::Condition(
+                Box::new(PacCondition::UrlProtocol(Protocol::Http)),
+                Box::new(PacExpression::Proxy(generic("10.0.1.1", 3128))),
+                Some(Box::new(PacExpression::Condition(
+                    Box::new(PacCondition::UrlProtocol(Protocol::Https)),
+                    Box::new(PacExpression::Proxy(generic("10.0.1.1", 3128))),
+                    Some(Box::new(PacExpression::Proxy(ProxyType::Direct))),
+                ))),
+            ))),
+        );
+        let expr = analyze(pac).unwrap();
+        assert_eq!(expr, expected);
+        // The generated JavaScript must be re-analyzable into the same tree.
+        let js = format!("function FindProxyForURL(url, host) {{ {} }}", expr.to_js());
+        assert_eq!(analyze(&js).unwrap(), expected);
     }
 
     #[test]
-    fn test_pac_file_with_multiple_network_conditions() {
-        let mut interner = Interner::default();
-
-        let pac_content = r#"
+    fn sequential_ifs_without_else() {
+        let pac = r#"
 function FindProxyForURL(url, host) {
 // If URL has no dots in host name, send traffic direct.
     if (isPlainHostName(host)) return "DIRECT";
@@ -450,18 +271,37 @@ function FindProxyForURL(url, host) {
       return "PROXY 199.19.250.164:8080; DIRECT";
 }
 "#;
-
-        let source = Source::from_bytes(pac_content.as_bytes());
-        let parse_result = Parser::new(source)
-            .parse_script(&Scope::new_global(), &mut interner)
-            .expect("Failed to parse PAC file");
-
-        let pac_expression: PacExpression = build_pac_expression(parse_result, &interner).unwrap();
-        println!("PacExpression JS:\n{}", pac_expression.to_js());
-
-        match pac_expression {
-            PacExpression::Chain(_) => assert!(true),
-            _ => assert!(false),
+        let mut expr = analyze(pac).unwrap();
+        let mut depth = 0;
+        while let PacExpression::Condition(_, then, Some(otherwise)) = expr {
+            assert_eq!(*then, PacExpression::Proxy(ProxyType::Direct));
+            expr = *otherwise;
+            depth += 1;
         }
+        assert_eq!(depth, 3);
+        // the unreachable second return is ignored
+        assert_eq!(
+            expr,
+            PacExpression::Proxy(ProxyType::ProxyFallbackChain(vec![generic("proxy.threatpulse.net", 8080), ProxyType::Direct]))
+        );
+    }
+
+    #[test]
+    fn variables_are_not_analyzable() {
+        let pac = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/complicated.pac")).unwrap();
+        assert!(matches!(analyze(&pac), Err(AnalysisError::Unsupported(_))));
+    }
+
+    #[test]
+    fn invalid_proxy_strings_are_rejected() {
+        // templated placeholders are not valid proxy addresses
+        let pac = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/variables.pac")).unwrap();
+        assert!(matches!(analyze(&pac), Err(AnalysisError::Unsupported(_))));
+    }
+
+    #[test]
+    fn missing_function() {
+        assert_eq!(analyze("function foo() { return 1; }"), Err(AnalysisError::MissingFindProxyForURL));
+        assert!(matches!(analyze("function ("), Err(AnalysisError::Syntax(_))));
     }
 }
