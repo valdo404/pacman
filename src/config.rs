@@ -1,30 +1,19 @@
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConfig;
 use std::error::Error;
-use std::fs::File;
-use std::io::BufReader;
 
+/// TLS configuration of the HTTPS listener (clients talk TLS to pacman itself).
 pub fn create_tls_config(cert_path: &str, key_path: &str) -> Result<ServerConfig, Box<dyn Error + Send + Sync>> {
-    let cert_file = File::open(cert_path)?;
-    let mut cert_reader = BufReader::new(cert_file);
-
-    let key_file = File::open(key_path)?;
-    let mut key_reader = BufReader::new(key_file);
-
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .filter_map(|result| result.ok())
-        .collect();
-
-    let key = rustls_pemfile::pkcs8_private_keys(&mut key_reader)
-        .filter_map(|result| result.ok())
-        .next()
-        .ok_or("no private key found")?;
-
-    let key = PrivateKeyDer::Pkcs8(key);
-
-    let config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-
+    let certs = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| format!("{cert_path}: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{cert_path}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("{cert_path}: no certificate found").into());
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path).map_err(|e| format!("{key_path}: {e}"))?;
+    let mut config = ServerConfig::builder().with_no_client_auth().with_single_cert(certs, key)?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(config)
 }

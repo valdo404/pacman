@@ -29,6 +29,31 @@ impl ToJs for PacExpression {
 }
 
 impl PacExpression {
+    /// Human readable, indented rendering of the decision tree.
+    pub fn pretty(&self) -> String {
+        let mut out = String::new();
+        self.pretty_into(&mut out, 0);
+        out
+    }
+
+    fn pretty_into(&self, out: &mut String, depth: usize) {
+        let pad = "  ".repeat(depth);
+        match self {
+            PacExpression::Proxy(proxy) => out.push_str(&format!("{pad}=> {proxy}\n")),
+            PacExpression::Condition(condition, then, otherwise) => {
+                out.push_str(&format!("{pad}if {}\n", condition.to_js()));
+                then.pretty_into(out, depth + 1);
+                match otherwise {
+                    Some(otherwise) => {
+                        out.push_str(&format!("{pad}else\n"));
+                        otherwise.pretty_into(out, depth + 1);
+                    }
+                    None => out.push_str(&format!("{pad}else\n{pad}  => (no decision)\n")),
+                }
+            }
+        }
+    }
+
     /// Walks the decision tree. `None` means the script returns no decision.
     pub fn evaluate(&self, ctx: &crate::conditions::EvalContext) -> Option<&ProxyType> {
         match self {

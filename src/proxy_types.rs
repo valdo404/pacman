@@ -68,8 +68,11 @@ impl ProxyType {
         }
     }
 
-    pub fn to_string(&self) -> String {
-        match self {
+}
+
+impl std::fmt::Display for ProxyType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
             ProxyType::Direct => "DIRECT".to_string(),
             ProxyType::Http { host, port } => format!("HTTP {}:{}", host, port),
             ProxyType::Https { host, port } => format!("HTTPS {}:{}", host, port),
@@ -82,7 +85,8 @@ impl ProxyType {
                 .map(|p| p.to_string())
                 .collect::<Vec<_>>()
                 .join("; "),
-        }
+        };
+        f.write_str(&text)
     }
 }
 

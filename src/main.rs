@@ -1,204 +1,291 @@
 mod builtins;
-mod pac;
-mod runtime;
-mod logic;
 mod conditions;
-mod proxy_types;
-mod tunnel;
+mod config;
+mod env_proxy;
 mod forwarder;
+mod handler;
+mod logic;
+mod pac;
+mod proxy_types;
+mod router;
+mod runtime;
+mod tunnel;
+mod upstream;
 
-use rustls::ServerConfig;
-use std::{
-    fmt::Debug,
-    net::SocketAddr,
-    sync::Arc,
-};
-use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
-use clap::Parser;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use forwarder::{Forwarder, RoutingForwarder};
+use handler::{handle_request, State};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use router::{PacSource, Router};
+use std::error::Error;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use upstream::Connector;
 
-use forwarder::{Forwarder, DirectForwarder, ProxyForwarder};
-use http::header::HeaderMap;
-use hyper::Uri;
-
-mod handler;
-mod config;
-
-use handler::handle_request;
-use config::create_tls_config;
+type BoxError = Box<dyn Error + Send + Sync>;
 
 #[derive(Parser, Debug)]
-#[command(name = "pacman")]
-#[command(about = "A proxy auto-config (PAC) file parser and proxy server")]
-struct Args {
-    /// Path to the certificate file
-    #[arg(short, long)]
-    cert: String,
+#[command(name = "pacman", version, about = "A PAC (proxy auto-config) aware local proxy and PAC toolbox")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-    /// Path to the private key file
-    #[arg(short, long)]
-    key: String,
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Run the proxy server
+    Serve(ServeArgs),
+    /// Evaluate a PAC script for one or more URLs
+    Eval(EvalArgs),
+    /// Statically analyze a PAC script and export its decision tree
+    Analyze(AnalyzeArgs),
+}
 
-    /// HTTP proxy listen address
-    #[arg(long, default_value = "127.0.0.1:8080")]
-    http_addr: String,
-
-    /// HTTPS proxy listen address
-    #[arg(long, default_value = "127.0.0.1:8443")]
-    https_addr: String,
-
-    /// Upstream proxy to forward requests to
+#[derive(Args, Debug)]
+struct ServeArgs {
+    /// PAC script: path, file:// or http(s):// URL
     #[arg(long)]
-    upstream_proxy: Option<String>,
-
-    /// Skip TLS verification when connecting to upstream proxy
+    pac: Option<String>,
+    /// Reload the PAC script every N seconds (0 disables)
+    #[arg(long, default_value_t = 300)]
+    pac_refresh: u64,
+    /// Number of JavaScript workers evaluating the PAC script
+    #[arg(long, default_value_t = 2)]
+    workers: usize,
+    /// Plain HTTP proxy listen address
+    #[arg(long, alias = "http-addr", default_value = "127.0.0.1:8080")]
+    listen: SocketAddr,
+    /// TLS proxy listen address (requires --cert and --key)
+    #[arg(long, alias = "https-addr", requires_all = ["cert", "key"])]
+    tls_listen: Option<SocketAddr>,
+    #[arg(short, long)]
+    cert: Option<String>,
+    #[arg(short, long)]
+    key: Option<String>,
+    /// Send everything to these upstream proxies (in failover order), ignoring PAC and environment
+    #[arg(long, value_delimiter = ',')]
+    upstream_proxy: Vec<String>,
+    /// Do not verify TLS certificates of HTTPS upstream proxies
     #[arg(long)]
     upstream_insecure: bool,
+    /// Ignore http_proxy / https_proxy / all_proxy / no_proxy
+    #[arg(long)]
+    no_env: bool,
+    /// Connection timeout in seconds
+    #[arg(long, default_value_t = 10)]
+    connect_timeout: u64,
 }
 
-async fn run_http_server(
-    addr: SocketAddr,
-    proxy_uri: Option<String>,
-    insecure: bool,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let listener = TcpListener::bind(addr).await?;
-    println!("HTTP Listening on http://{}", addr);
-
-    let forwarder: Arc<dyn Forwarder> = if let Some(proxy_uri) = proxy_uri {
-        println!("Using upstream proxy: {}", proxy_uri);
-        let mut headers = HeaderMap::new();
-        // Add any custom headers for the upstream proxy if needed
-        Arc::new(ProxyForwarder::new(
-            proxy_uri.parse::<Uri>().expect("Invalid proxy URI"),
-            headers,
-            insecure
-        ))
-    } else {
-        Arc::new(DirectForwarder::new())
-    };
-
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let io = TokioIo::new(stream);
-        let forwarder = forwarder.clone();
-
-        tokio::spawn(async move {
-            if let Err(err) = http1::Builder::new()
-                .serve_connection(
-                    io,
-                    service_fn(move |req| handle_request(req, forwarder.clone())),
-                )
-                .with_upgrades()
-                .await
-            {
-                eprintln!("Error serving connection: {}", err);
-            }
-        });
-    }
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum Engine {
+    /// Execute the script with the JavaScript engine
+    Js,
+    /// Evaluate the statically extracted decision tree
+    Tree,
 }
 
-async fn run_https_server(
-    addr: SocketAddr,
-    tls_config: ServerConfig,
-    proxy_uri: Option<String>,
-    insecure: bool,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
-    let listener = TcpListener::bind(addr).await?;
-    println!("HTTPS Listening on https://{}", addr);
+#[derive(Args, Debug)]
+struct EvalArgs {
+    /// PAC script: path, file:// or http(s):// URL
+    #[arg(long)]
+    pac: String,
+    #[arg(long, value_enum, default_value_t = Engine::Js)]
+    engine: Engine,
+    /// Pretend the local IP address is this one (myIpAddress)
+    #[arg(long)]
+    my_ip: Option<std::net::IpAddr>,
+    /// Static name resolution, host=ip (repeatable)
+    #[arg(long = "resolve", value_parser = parse_resolve)]
+    resolve: Vec<(String, std::net::IpAddr)>,
+    /// Evaluate at this instant (RFC 3339), for weekdayRange/dateRange/timeRange
+    #[arg(long)]
+    at: Option<chrono::DateTime<chrono::FixedOffset>>,
+    /// URLs to evaluate
+    #[arg(required = true)]
+    urls: Vec<String>,
+}
 
-    let forwarder: Arc<dyn Forwarder> = if let Some(proxy_uri) = proxy_uri {
-        println!("Using upstream proxy: {}", proxy_uri);
-        let mut headers = HeaderMap::new();
-        // Add any custom headers for the upstream proxy if needed
-        Arc::new(ProxyForwarder::new(
-            proxy_uri.parse::<Uri>().expect("Invalid proxy URI"),
-            headers,
-            insecure
-        ))
-    } else {
-        Arc::new(DirectForwarder::new())
-    };
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+enum Format {
+    Text,
+    Json,
+    Js,
+}
 
-    while let Ok((stream, addr)) = listener.accept().await {
-        println!("Accepted connection from {}", addr);
-        let tls_acceptor = tls_acceptor.clone();
-        let forwarder = forwarder.clone();
+#[derive(Args, Debug)]
+struct AnalyzeArgs {
+    /// PAC script: path, file:// or http(s):// URL
+    #[arg(long)]
+    pac: String,
+    #[arg(long, value_enum, default_value_t = Format::Text)]
+    format: Format,
+}
 
-        tokio::spawn(async move {
-            match tls_acceptor.accept(stream).await {
-                Ok(tls_stream) => {
-                    let (_, session) = tls_stream.get_ref();
-                    let sni = session
-                        .server_name()
-                        .map_or("None".to_string(), |s| s.to_string());
-                    let protocol = session
-                        .alpn_protocol()
-                        .map_or("None".to_string(), |p| String::from_utf8_lossy(p).to_string());
-                    let version = session
-                        .protocol_version()
-                        .map_or("Unknown".to_string(), |v| format!("{:?}", v));
+fn parse_resolve(value: &str) -> Result<(String, std::net::IpAddr), String> {
+    let (host, ip) = value.split_once('=').ok_or("expected host=ip")?;
+    Ok((host.to_ascii_lowercase(), ip.parse().map_err(|e| format!("{ip}: {e}"))?))
+}
 
-                    println!("New TLS connection from {}: SNI: {}, Protocol: {:?}, Version: {:?}",
-                             addr, sni, protocol, version);
+/// Static entries first, then the system resolver.
+struct OverrideResolver {
+    overrides: builtins::StaticResolver,
+    system: builtins::SystemResolver,
+}
 
-                    let io = TokioIo::new(tls_stream);
-                    if let Err(err) = http1::Builder::new()
-                        .serve_connection(
-                            io,
-                            service_fn(move |req| handle_request(req, forwarder.clone())),
-                        )
-                        .with_upgrades()
-                        .await
-                    {
-                        eprintln!("Error serving TLS connection: {}", err);
-                    }
-                }
-                Err(e) => eprintln!("TLS handshake failed: {}", e),
-            }
-        });
+impl builtins::Resolver for OverrideResolver {
+    fn resolve(&self, host: &str) -> Option<std::net::IpAddr> {
+        self.overrides.hosts.get(&host.to_ascii_lowercase()).copied().or_else(|| self.system.resolve(host))
     }
 
-    Ok(())
+    fn my_ip_address(&self) -> std::net::IpAddr {
+        self.overrides.my_ip.unwrap_or_else(|| self.system.my_ip_address())
+    }
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let args = Args::parse();
-
-    let http_addr: SocketAddr = args
-        .http_addr
-        .parse()
-        .expect("Invalid HTTP address");
-
-    let https_addr: SocketAddr = args
-        .https_addr
-        .parse()
-        .expect("Invalid HTTPS address");
-
-    let tls_config = create_tls_config(&args.cert, &args.key)?;
-
-    println!("Starting proxy server:");
-    println!("  HTTP on {}", http_addr);
-    println!("  HTTPS on {}", https_addr);
-    println!("  Using cert: {}", args.cert);
-    println!("  Using key: {}", args.key);
-
-    tokio::select! {
-        result = run_http_server(http_addr, args.upstream_proxy.clone(), args.upstream_insecure) => {
-            if let Err(e) = result {
-                eprintln!("HTTP server error: {}", e);
-            }
-        }
-        result = run_https_server(https_addr, tls_config, args.upstream_proxy, args.upstream_insecure) => {
-            if let Err(e) = result {
-                eprintln!("HTTPS server error: {}", e);
-            }
-        }
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "pacman=info,pac=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+    let result = match Cli::parse().command {
+        Command::Serve(args) => serve(args).await,
+        Command::Eval(args) => eval(args).await,
+        Command::Analyze(args) => analyze(args).await,
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
+}
 
+async fn eval(args: EvalArgs) -> Result<(), BoxError> {
+    let connector = Connector::new(Duration::from_secs(10), false);
+    let script = router::fetch(&args.pac, &connector).await?;
+    let resolver = Arc::new(OverrideResolver {
+        overrides: builtins::StaticResolver { hosts: args.resolve.into_iter().collect(), my_ip: args.my_ip },
+        system: builtins::SystemResolver::default(),
+    });
+    let clock: Arc<dyn builtins::Clock> = match args.at {
+        Some(at) => Arc::new(builtins::FixedClock(at)),
+        None => Arc::new(builtins::SystemClock),
+    };
+    let tree = match args.engine {
+        Engine::Tree => Some(pac::analyze(&script)?),
+        Engine::Js => None,
+    };
+    let env = runtime::Environment { resolver: resolver.clone(), clock: clock.clone() };
+    for url in &args.urls {
+        let uri: hyper::Uri = url.parse()?;
+        let host = uri.host().ok_or_else(|| format!("{url}: missing host"))?;
+        let result = match &tree {
+            Some(tree) => {
+                let ctx = conditions::EvalContext { url, host, resolver: resolver.as_ref(), clock: clock.as_ref() };
+                tree.evaluate(&ctx).map(|p| p.to_string()).unwrap_or_default()
+            }
+            None => runtime::find_proxy_once(&script, env.clone(), &forwarder::pac_url(&uri), host)?,
+        };
+        println!("{url}\t{result}");
+    }
     Ok(())
+}
+
+async fn analyze(args: AnalyzeArgs) -> Result<(), BoxError> {
+    use logic::ToJs;
+    let connector = Connector::new(Duration::from_secs(10), false);
+    let script = router::fetch(&args.pac, &connector).await?;
+    let tree = pac::analyze(&script)?;
+    match args.format {
+        Format::Json => println!("{}", serde_json::to_string_pretty(&tree)?),
+        Format::Js => println!("function FindProxyForURL(url, host) {{\n    {}\n}}", tree.to_js()),
+        Format::Text => print!("{}", tree.pretty()),
+    }
+    Ok(())
+}
+
+async fn serve(args: ServeArgs) -> Result<(), BoxError> {
+    let connector = Arc::new(Connector::new(Duration::from_secs(args.connect_timeout), args.upstream_insecure));
+
+    let fixed = if args.upstream_proxy.is_empty() {
+        None
+    } else {
+        Some(args.upstream_proxy.iter().map(|p| env_proxy::parse_proxy_url(p)).collect::<Result<Vec<_>, _>>()?)
+    };
+    let env = if args.no_env { env_proxy::EnvProxies::default() } else { env_proxy::EnvProxies::from_env()? };
+    if !env.is_empty() {
+        tracing::info!("environment proxies take precedence over the PAC script (use --no-env to ignore them)");
+    }
+    let pac = match &args.pac {
+        Some(location) => {
+            let source = PacSource::load(location, &connector, runtime::Environment::default(), args.workers).await?;
+            tracing::info!("loaded PAC script from {location}");
+            if args.pac_refresh > 0 {
+                source.spawn_refresh(connector.clone(), Duration::from_secs(args.pac_refresh));
+            }
+            Some(source)
+        }
+        None => None,
+    };
+
+    let pac_script: Option<Box<dyn Fn() -> String + Send + Sync>> =
+        pac.clone().map(|p| Box::new(move || p.script()) as Box<dyn Fn() -> String + Send + Sync>);
+    let forwarder: Arc<dyn Forwarder> = Arc::new(RoutingForwarder::new(Router { fixed, env, pac }, connector));
+    let state = Arc::new(State { forwarder, advertised: args.listen.to_string(), pac_script });
+
+    let plain = serve_plain(args.listen, state.clone());
+    match (args.tls_listen, args.cert, args.key) {
+        (Some(addr), Some(cert), Some(key)) => {
+            let tls = TlsAcceptor::from(Arc::new(config::create_tls_config(&cert, &key)?));
+            tokio::try_join!(plain, serve_tls(addr, tls, state))?;
+        }
+        _ => plain.await?,
+    }
+    Ok(())
+}
+
+async fn serve_connection<I>(io: I, state: Arc<State>)
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |req| handle_request(req, state.clone()));
+    if let Err(e) = http1::Builder::new()
+        .preserve_header_case(true)
+        .serve_connection(TokioIo::new(io), service)
+        .with_upgrades()
+        .await
+    {
+        tracing::debug!("connection error: {e}");
+    }
+}
+
+async fn serve_plain(addr: SocketAddr, state: Arc<State>) -> Result<(), BoxError> {
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!("HTTP proxy listening on {addr} (PAC for clients: http://{addr}/proxy.pac)");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        tokio::spawn(serve_connection(stream, state.clone()));
+    }
+}
+
+async fn serve_tls(addr: SocketAddr, acceptor: TlsAcceptor, state: Arc<State>) -> Result<(), BoxError> {
+    let listener = TcpListener::bind(addr).await?;
+    tracing::info!("HTTPS proxy listening on {addr}");
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let state = state.clone();
+        tokio::spawn(async move {
+            match acceptor.accept(stream).await {
+                Ok(tls) => serve_connection(tls, state).await,
+                Err(e) => tracing::debug!("TLS handshake with {peer} failed: {e}"),
+            }
+        });
+    }
 }

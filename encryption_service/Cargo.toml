@@ -16,7 +16,6 @@ encryption = { path = "../encryption" }
 request_analysis = { path = "../request_analysis" }
 tokio = { workspace = true }
 hyper = { workspace = true, features = ["server", "client", "http1"] }
-hyper-tls = { workspace = true }
 hyper-util = { workspace = true, features = ["client", "http1"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
