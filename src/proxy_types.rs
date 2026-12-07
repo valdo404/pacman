@@ -1,6 +1,6 @@
 use crate::logic::ToJs;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum ProxyType {
     Direct,
     Http { host: String, port: u16 },

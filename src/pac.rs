@@ -304,4 +304,60 @@ function FindProxyForURL(url, host) {
         assert_eq!(analyze("function foo() { return 1; }"), Err(AnalysisError::MissingFindProxyForURL));
         assert!(matches!(analyze("function ("), Err(AnalysisError::Syntax(_))));
     }
+
+    /// The decision tree and the JavaScript runtime must agree.
+    #[test]
+    fn analysis_matches_runtime() {
+        use crate::builtins::{FixedClock, StaticResolver};
+        use crate::conditions::EvalContext;
+        use crate::runtime::{find_proxy_once, parse_result, Environment};
+        use chrono::{FixedOffset, TimeZone};
+        use std::sync::Arc;
+
+        let pac = r#"
+        function FindProxyForURL(url, host) {
+            if (isPlainHostName(host) || localHostOrDomainIs(host, "www.corp.example")) return "DIRECT";
+            if (isInNet(host, "10.0.0.0", "255.0.0.0") || isInNet(myIpAddress(), "192.168.0.0", "255.255.0.0")) return "DIRECT";
+            if (shExpMatch(url, "*://*.blocked.example/*")) return "PROXY sink.example:1";
+            if (url.substring(0, 4) == "ftp:" || url.indexOf("/private/") >= 0) return "SOCKS5 socks.example:1080";
+            if (weekdayRange("SAT", "SUN") && timeRange(8, 20)) return "PROXY weekend.example:3128";
+            if (dateRange("DEC", 24, "DEC", 26) || !dnsDomainIs(host, ".example")) return "PROXY holiday.example:3128; DIRECT";
+            return "PROXY default.example:3128; DIRECT";
+        }"#;
+        let tree = analyze(pac).unwrap();
+        let mut resolver = StaticResolver::default();
+        resolver.hosts.insert("db.example".into(), "10.4.4.4".parse().unwrap());
+        resolver.my_ip = Some("172.16.0.5".parse().unwrap());
+        let resolver = Arc::new(resolver);
+        let tz = FixedOffset::east_opt(3600).unwrap();
+        let instants = [
+            tz.with_ymd_and_hms(2024, 12, 25, 9, 0, 0).unwrap(),
+            tz.with_ymd_and_hms(2024, 6, 1, 9, 0, 0).unwrap(), // saturday
+            tz.with_ymd_and_hms(2024, 6, 3, 22, 0, 0).unwrap(),
+        ];
+        let requests = [
+            ("http://intranet/", "intranet"),
+            ("http://www/", "www"),
+            ("http://db.example/", "db.example"),
+            ("https://a.blocked.example/x", "a.blocked.example"),
+            ("ftp://files.example/", "files.example"),
+            ("http://site.example/private/doc", "site.example"),
+            ("http://site.example/", "site.example"),
+            ("http://www.other.org/", "www.other.org"),
+        ];
+        for instant in instants {
+            let clock = Arc::new(FixedClock(instant));
+            let env = Environment { resolver: resolver.clone(), clock: clock.clone() };
+            for (url, host) in requests {
+                let ctx = EvalContext { url, host, resolver: resolver.as_ref(), clock: clock.as_ref() };
+                let from_tree = tree.evaluate(&ctx).cloned().unwrap();
+                let from_js = parse_result(&find_proxy_once(pac, env.clone(), url, host).unwrap()).unwrap();
+                let from_tree = match from_tree {
+                    ProxyType::ProxyFallbackChain(chain) => chain,
+                    single => vec![single],
+                };
+                assert_eq!(from_tree, from_js, "{url} at {instant}");
+            }
+        }
+    }
 }

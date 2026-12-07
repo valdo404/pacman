@@ -6,7 +6,7 @@ pub trait ToJs {
     fn to_js(&self) -> String;
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum PacExpression {
     Proxy(ProxyType),
     /// condition, if branch, optional else branch (`None`: falls through, i.e. no proxy decision)
@@ -29,6 +29,20 @@ impl ToJs for PacExpression {
 }
 
 impl PacExpression {
+    /// Walks the decision tree. `None` means the script returns no decision.
+    pub fn evaluate(&self, ctx: &crate::conditions::EvalContext) -> Option<&ProxyType> {
+        match self {
+            PacExpression::Proxy(proxy) => Some(proxy),
+            PacExpression::Condition(condition, then, otherwise) => {
+                if condition.evaluate(ctx) {
+                    then.evaluate(ctx)
+                } else {
+                    otherwise.as_ref().and_then(|e| e.evaluate(ctx))
+                }
+            }
+        }
+    }
+
     pub fn from_proxy_string(proxy_str: &str) -> Option<PacExpression> {
         if proxy_str == "DIRECT" {
             return Some(PacExpression::Proxy(Direct));

@@ -8,7 +8,7 @@ use boa_engine::ast::expression::operator::binary::{BinaryOp, LogicalOp, Relatio
 use boa_engine::interner::Interner;
 use crate::logic::ToJs;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Protocol {
     Http,
     Https,
@@ -44,7 +44,7 @@ impl std::fmt::Display for Protocol {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Weekday {
     Mon,
     Tue,
@@ -84,7 +84,7 @@ impl std::fmt::Display for Weekday {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum Month {
     Jan,
     Feb,
@@ -139,30 +139,33 @@ impl std::fmt::Display for Month {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum DateSpec {
     MonthDay { month: Month, day: u8 },
     Month(Month),
     Day(u8),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum TimeSpec {
     Hour(u8),
     HourMinute { hour: u8, minute: u8 },
     Gmt(HourMinute),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct HourMinute {
     hour: u8,
     minute: u8,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum PacCondition {
     HostMatches(String),
+    /// `isInNet(host, pattern, mask)`
     IpInNet(String, String),
+    /// `isInNet(myIpAddress(), pattern, mask)`
+    MyIpInNet(String, String),
     UrlContains(String),
     IsPlainHostName(),
     DnsDomainIs(String),
@@ -189,6 +192,8 @@ impl ToJs for PacCondition {
             PacCondition::HostMatches(pattern) =>
                 format!("shExpMatch(host, \"{}\")", pattern),
             PacCondition::IpInNet(pattern, mask) =>
+                format!("isInNet(host, \"{}\", \"{}\")", pattern, mask),
+            PacCondition::MyIpInNet(pattern, mask) =>
                 format!("isInNet(myIpAddress(), \"{}\", \"{}\")", pattern, mask),
             PacCondition::UrlContains(text) =>
                 format!("url.indexOf(\"{}\") >= 0", text),
@@ -209,7 +214,7 @@ impl ToJs for PacCondition {
             PacCondition::DnsResolve() =>
                 "dnsResolve(host)".to_string(),
             PacCondition::ConvertAddr(ip) =>
-                format!("convert_addr({})", ip),
+                format!("convert_addr(\"{}\")", ip),
             PacCondition::DnsDomainLevels() =>
                 format!("dnsDomainLevels(host)"),
             PacCondition::WeekdayRange(start, end) => {
@@ -469,7 +474,9 @@ fn parse_is_in_net(args: &[Expression], interner: &Interner) -> Option<PacCondit
     if args.len() == 3 {
         let ip = lit_str(&args[1], interner)?;
         let mask = lit_str(&args[2], interner)?;
-        return Some(PacCondition::IpInNet(ip, mask));
+        let my_ip = matches!(&args[0], Expression::Call(call)
+            if ident_name(call.function(), interner).as_deref() == Some("myIpAddress"));
+        return Some(if my_ip { PacCondition::MyIpInNet(ip, mask) } else { PacCondition::IpInNet(ip, mask) });
     }
     None
 }
@@ -798,7 +805,10 @@ mod condition_tests {
         let condition = r#"isInNet(myIpAddress(), "192.168.0.0", "255.255.0.0")"#;
         let result = parse_test_condition(condition).unwrap();
         println!("Parsed isInNet: {:?}", result);
-        assert!(matches!(result, PacCondition::IpInNet(pattern, mask) if pattern == "192.168.0.0" && mask == "255.255.0.0"));
+        assert!(matches!(result, PacCondition::MyIpInNet(pattern, mask) if pattern == "192.168.0.0" && mask == "255.255.0.0"));
+        let result = parse_test_condition(r#"isInNet(host, "10.0.0.0", "255.0.0.0")"#).unwrap();
+        assert_eq!(result, PacCondition::IpInNet("10.0.0.0".into(), "255.0.0.0".into()));
+        assert_eq!(result.to_js(), r#"isInNet(host, "10.0.0.0", "255.0.0.0")"#);
     }
 
     #[test]
@@ -921,8 +931,76 @@ mod to_js_tests {
         println!("Generated complex condition JS:\n{}", js);
         assert_eq!(
             js,
-            "(isPlainHostName(host)) && ((dnsDomainIs(host, \".company.com\")) || (isInNet(myIpAddress(), \"10.0.0.0\", \"255.0.0.0\")))"
+            "(isPlainHostName(host)) && ((dnsDomainIs(host, \".company.com\")) || (isInNet(host, \"10.0.0.0\", \"255.0.0.0\")))"
         );
     }
 
+}
+
+/// Inputs of a PAC decision.
+pub struct EvalContext<'a> {
+    pub url: &'a str,
+    pub host: &'a str,
+    pub resolver: &'a dyn crate::builtins::Resolver,
+    pub clock: &'a dyn crate::builtins::Clock,
+}
+
+impl PacCondition {
+    /// Evaluates the condition with the same semantics as the JavaScript runtime.
+    pub fn evaluate(&self, ctx: &EvalContext) -> bool {
+        use crate::builtins::{self as b, Arg};
+        let month = |m: &Month| Arg::Str(m.to_string());
+        let date = |d: &DateSpec| match d {
+            DateSpec::MonthDay { month: m, day } => vec![Arg::Num(*day as i64), month(m)],
+            DateSpec::Month(m) => vec![month(m)],
+            DateSpec::Day(day) => vec![Arg::Num(*day as i64)],
+        };
+        let time = |t: &TimeSpec| match t {
+            TimeSpec::Hour(h) => vec![Arg::Num(*h as i64)],
+            TimeSpec::HourMinute { hour, minute } | TimeSpec::Gmt(HourMinute { hour, minute }) => {
+                vec![Arg::Num(*hour as i64), Arg::Num(*minute as i64)]
+            }
+        };
+        match self {
+            PacCondition::HostMatches(pattern) => b::sh_exp_match(ctx.host, pattern),
+            PacCondition::UrlMatches(pattern) => b::sh_exp_match(ctx.url, pattern),
+            PacCondition::IpInNet(pattern, mask) => b::is_in_net(ctx.resolver, ctx.host, pattern, mask),
+            PacCondition::MyIpInNet(pattern, mask) => {
+                b::is_in_net(ctx.resolver, &ctx.resolver.my_ip_address().to_string(), pattern, mask)
+            }
+            PacCondition::UrlContains(text) => ctx.url.contains(text.as_str()),
+            PacCondition::IsPlainHostName() => b::is_plain_host_name(ctx.host),
+            PacCondition::DnsDomainIs(domain) => b::dns_domain_is(ctx.host, domain),
+            PacCondition::Or(l, r) => l.evaluate(ctx) || r.evaluate(ctx),
+            PacCondition::And(l, r) => l.evaluate(ctx) && r.evaluate(ctx),
+            PacCondition::Not(c) => !c.evaluate(ctx),
+            PacCondition::HostEquals(host) => ctx.host == host,
+            PacCondition::UrlProtocol(protocol) => ctx.url.starts_with(&protocol.to_string()),
+            PacCondition::LocalHostOrDomainIs(domain) => b::local_host_or_domain_is(ctx.host, domain),
+            PacCondition::DnsResolve() | PacCondition::IsResolvable() => b::is_resolvable(ctx.resolver, ctx.host),
+            PacCondition::ConvertAddr(ip) => b::convert_addr(ip) != 0,
+            PacCondition::DnsDomainLevels() => b::dns_domain_levels(ctx.host) > 0,
+            PacCondition::WeekdayRange(start, end) => {
+                b::weekday_range(ctx.clock, &[Arg::Str(start.to_string()), Arg::Str(end.to_string())])
+            }
+            PacCondition::DateRange(start, end) => {
+                let mut args = date(start);
+                if let Some(end) = end {
+                    args.extend(date(end));
+                }
+                b::date_range(ctx.clock, &args)
+            }
+            PacCondition::TimeRange(start, end) => {
+                let mut args = time(start);
+                if let Some(end) = end {
+                    args.extend(time(end));
+                }
+                if matches!(start, TimeSpec::Gmt(_)) {
+                    args.push(Arg::Str("GMT".into()));
+                }
+                b::time_range(ctx.clock, &args)
+            }
+            PacCondition::Boolean(value) => *value,
+        }
+    }
 }
