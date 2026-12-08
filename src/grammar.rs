@@ -254,6 +254,8 @@ pub enum ProxyKind {
     Https,
     Socks,
     Socks4,
+    /// Extension: SOCKS4 with the name resolved by the proxy.
+    Socks4a,
     Socks5,
 }
 
@@ -282,6 +284,7 @@ impl Route {
             ProxyType::Https { host, port } => vec![hop(ProxyKind::Https, host, port)],
             ProxyType::Socks { host, port } => vec![hop(ProxyKind::Socks, host, port)],
             ProxyType::Socks4 { host, port } => vec![hop(ProxyKind::Socks4, host, port)],
+            ProxyType::Socks4a { host, port } => vec![hop(ProxyKind::Socks4a, host, port)],
             ProxyType::Socks5 { host, port } => vec![hop(ProxyKind::Socks5, host, port)],
             ProxyType::ProxyFallbackChain(list) => list.iter().flat_map(Route::from_proxy_type).collect(),
         }
@@ -306,6 +309,7 @@ impl Hop {
             ProxyKind::Https => ProxyType::Https { host, port },
             ProxyKind::Socks => ProxyType::Socks { host, port },
             ProxyKind::Socks4 => ProxyType::Socks4 { host, port },
+            ProxyKind::Socks4a => ProxyType::Socks4a { host, port },
             ProxyKind::Socks5 => ProxyType::Socks5 { host, port },
         }
     }

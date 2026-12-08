@@ -79,7 +79,8 @@ pub fn parse_proxy_url(value: &str) -> Result<Route, String> {
     let proxy = match scheme.as_str() {
         "http" => ProxyType::Http { host, port },
         "https" => ProxyType::Https { host, port },
-        "socks4" | "socks4a" => ProxyType::Socks4 { host, port },
+        "socks4" => ProxyType::Socks4 { host, port },
+        "socks4a" => ProxyType::Socks4a { host, port },
         _ => ProxyType::Socks5 { host, port },
     };
     let credentials = userinfo.map(|u| {

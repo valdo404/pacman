@@ -1,7 +1,7 @@
 //! Data plane: opens connections to targets, directly or through upstream proxies.
 
 use crate::proxy_types::ProxyType;
-use rustls::pki_types::ServerName;
+use rustls::pki_types::{CertificateDer, ServerName};
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
@@ -50,6 +50,7 @@ impl Hop {
             ProxyType::Http { host, port }
             | ProxyType::Https { host, port }
             | ProxyType::Socks4 { host, port }
+            | ProxyType::Socks4a { host, port }
             | ProxyType::Socks5 { host, port }
             | ProxyType::Socks { host, port }
             | ProxyType::Generic { host, port } => Ok((host, *port)),
@@ -142,10 +143,27 @@ pub struct Connector {
     failures: Mutex<HashMap<String, Instant>>,
 }
 
+/// How HTTPS upstream proxies are authenticated.
+#[derive(Debug, Clone, Default)]
+pub struct UpstreamTls {
+    /// Accept any certificate (`--upstream-insecure`).
+    pub insecure: bool,
+    /// Certificate authorities trusted for upstream proxies, on top of the system ones (`--upstream-ca`).
+    pub ca: Vec<CertificateDer<'static>>,
+}
+
 impl Connector {
     pub fn new(connect_timeout: Duration, insecure_upstream: bool) -> Self {
-        let tls = Arc::new(client_tls_config(false));
-        let upstream_tls = if insecure_upstream { Arc::new(client_tls_config(true)) } else { tls.clone() };
+        Self::with_upstream_tls(connect_timeout, UpstreamTls { insecure: insecure_upstream, ..Default::default() })
+    }
+
+    pub fn with_upstream_tls(connect_timeout: Duration, upstream: UpstreamTls) -> Self {
+        let tls = Arc::new(client_tls_config(false, &[]));
+        let upstream_tls = if upstream.insecure || !upstream.ca.is_empty() {
+            Arc::new(client_tls_config(upstream.insecure, &upstream.ca))
+        } else {
+            tls.clone()
+        };
         Self {
             tls: TlsConnector::from(tls),
             upstream_tls: TlsConnector::from(upstream_tls),
@@ -211,7 +229,13 @@ impl Connector {
                 .map_err(socks_error)?;
                 Ok(Box::new(stream))
             }
-            ProxyType::Socks4 { .. } => {
+            ProxyType::Socks4 { .. } | ProxyType::Socks4a { .. } => {
+                // SOCKS4 carries an IPv4 address: the name is resolved here, as curl and browsers do.
+                // SOCKS4a sends the name, for the proxy to resolve.
+                let target: tokio_socks::TargetAddr<'_> = match hop.proxy {
+                    ProxyType::Socks4 { .. } => tokio_socks::TargetAddr::Ip(resolve_ipv4(target.0, port).await?),
+                    _ => tokio_socks::TargetAddr::Domain(target.0.into(), port),
+                };
                 let stream = match &hop.credentials {
                     Some(c) => tokio_socks::tcp::Socks4Stream::connect_with_userid_and_socket(stream, target, &c.username).await,
                     None => tokio_socks::tcp::Socks4Stream::connect_with_socket(stream, target).await,
@@ -309,6 +333,13 @@ impl Connector {
     }
 }
 
+/// First IPv4 address of `host` (SOCKS4 has no room for IPv6 or names).
+async fn resolve_ipv4(host: &str, port: u16) -> io::Result<std::net::SocketAddr> {
+    tokio::net::lookup_host((host, port)).await?.find(std::net::SocketAddr::is_ipv4).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, format!("{host} has no IPv4 address (SOCKS4 needs one; socks4a lets the proxy resolve)"))
+    })
+}
+
 /// Tells which hop of a route failed.
 fn in_hop(e: io::Error, hop: &Hop) -> io::Error {
     io::Error::new(e.kind(), format!("{hop}: {e}"))
@@ -364,7 +395,7 @@ pub fn client_config_builder() -> rustls::ConfigBuilder<rustls::ClientConfig, ru
     rustls::ClientConfig::builder_with_provider(crypto_provider()).with_safe_default_protocol_versions().expect("default protocol versions")
 }
 
-fn client_tls_config(insecure: bool) -> rustls::ClientConfig {
+fn client_tls_config(insecure: bool, extra_roots: &[CertificateDer<'static>]) -> rustls::ClientConfig {
     let mut roots = rustls::RootCertStore::empty();
     let native = rustls_native_certs::load_native_certs();
     for cert in native.certs {
@@ -372,6 +403,11 @@ fn client_tls_config(insecure: bool) -> rustls::ClientConfig {
     }
     if roots.is_empty() {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    for cert in extra_roots {
+        if let Err(e) = roots.add(cert.clone()) {
+            tracing::warn!("ignoring an upstream CA certificate: {e}");
+        }
     }
     let mut config = client_config_builder().with_root_certificates(roots).with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -473,6 +509,51 @@ mod tests {
         assert_eq!(Route::chain(vec![Hop::new(ProxyType::Direct, None)]), Route::direct());
         assert_eq!(Route::new(ProxyType::Direct).to_string(), "DIRECT");
         assert!(Hop::new(ProxyType::Direct, None).address().is_err());
+    }
+
+    async fn read_nul_terminated(socket: &mut TcpStream) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            socket.read_exact(&mut byte).await.unwrap();
+            if byte[0] == 0 {
+                return out;
+            }
+            out.push(byte[0]);
+        }
+    }
+
+    /// Accepts one SOCKS4 request, grants it, and returns the requested address and name (4a).
+    async fn socks4_server() -> (u16, tokio::task::JoinHandle<(Vec<u8>, Vec<u8>)>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = [0u8; 8];
+            socket.read_exact(&mut head).await.unwrap();
+            let _user = read_nul_terminated(&mut socket).await;
+            let name = if head[4..7] == [0, 0, 0] && head[7] != 0 { read_nul_terminated(&mut socket).await } else { Vec::new() };
+            socket.write_all(&[0, 0x5a, 0, 0, 0, 0, 0, 0]).await.unwrap();
+            (head[4..8].to_vec(), name)
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn socks4_resolves_locally_and_socks4a_does_not() {
+        let connector = Connector::new(Duration::from_secs(2), false);
+        let (port, server) = socks4_server().await;
+        connector.tunnel(&Route::new(ProxyType::Socks4 { host: "127.0.0.1".into(), port }), "localhost", 80).await.unwrap();
+        assert_eq!(server.await.unwrap(), (vec![127, 0, 0, 1], Vec::new()));
+
+        let (port, server) = socks4_server().await;
+        connector.tunnel(&Route::new(ProxyType::Socks4a { host: "127.0.0.1".into(), port }), "origin.lab", 80).await.unwrap();
+        assert_eq!(server.await.unwrap(), (vec![0, 0, 0, 1], b"origin.lab".to_vec()));
+
+        let (port, _server) = socks4_server().await;
+        let route = Route::new(ProxyType::Socks4 { host: "127.0.0.1".into(), port });
+        let error = connector.tunnel(&route, "no-such-host.invalid", 80).await.err().unwrap();
+        assert!(error.to_string().starts_with("SOCKS4 127.0.0.1"), "{error}");
     }
 
     /// Minimal upstream HTTP proxy that only supports CONNECT, for tests.

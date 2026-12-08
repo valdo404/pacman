@@ -1,12 +1,35 @@
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub enum ProxyType {
     Direct,
-    Http { host: String, port: u16 },
-    Https { host: String, port: u16 },
-    Socks4 { host: String, port: u16 },
-    Socks5 { host: String, port: u16 },
-    Socks { host: String, port: u16 },
-    Generic { host: String, port: u16 },
+    Http {
+        host: String,
+        port: u16,
+    },
+    Https {
+        host: String,
+        port: u16,
+    },
+    Socks4 {
+        host: String,
+        port: u16,
+    },
+    /// SOCKS4a: the proxy resolves the target name (extension, not a PAC keyword in browsers).
+    Socks4a {
+        host: String,
+        port: u16,
+    },
+    Socks5 {
+        host: String,
+        port: u16,
+    },
+    Socks {
+        host: String,
+        port: u16,
+    },
+    Generic {
+        host: String,
+        port: u16,
+    },
     ProxyFallbackChain(Vec<ProxyType>), // Compound proxy chain
 }
 
@@ -48,6 +71,7 @@ impl ProxyType {
                     "HTTP" => Some(ProxyType::Http { host, port }),
                     "HTTPS" => Some(ProxyType::Https { host, port }),
                     "SOCKS4" => Some(ProxyType::Socks4 { host, port }),
+                    "SOCKS4A" => Some(ProxyType::Socks4a { host, port }),
                     "SOCKS5" => Some(ProxyType::Socks5 { host, port }),
                     "SOCKS" => Some(ProxyType::Socks { host, port }),
                     "PROXY" => Some(ProxyType::Generic { host, port }),
@@ -68,6 +92,7 @@ impl std::fmt::Display for ProxyType {
             ProxyType::Http { host, port } => format!("HTTP {}:{}", host, port),
             ProxyType::Https { host, port } => format!("HTTPS {}:{}", host, port),
             ProxyType::Socks4 { host, port } => format!("SOCKS4 {}:{}", host, port),
+            ProxyType::Socks4a { host, port } => format!("SOCKS4A {}:{}", host, port),
             ProxyType::Socks5 { host, port } => format!("SOCKS5 {}:{}", host, port),
             ProxyType::Socks { host, port } => format!("SOCKS {}:{}", host, port),
             ProxyType::Generic { host, port } => format!("PROXY {}:{}", host, port),

@@ -16,6 +16,7 @@ pacman serve --pac http://wpad.corp/proxy.pac            # PAC script, executed 
 pacman serve --pac proxy.pac --engine tree               # statically extracted decision tree
 pacman serve --pac rules.json                            # rulebook (JSON), may contain proxy chains
 pacman serve --upstream-proxy 'http://a:3128>socks5://b:1080'   # fixed chain: b is reached through a
+pacman serve --upstream-proxy https://proxy.corp:443 --upstream-ca corp-ca.pem   # HTTPS proxy, private CA
 pacman serve --tls-listen 0.0.0.0:8443 --cert cert.pem --key key.pem
 
 curl -x http://127.0.0.1:8080 https://example.com
@@ -42,7 +43,8 @@ statically are kept as opaque conditions, decided at run time by the JavaScript 
 (`--embed-script`).
 
 Rulebooks may use extensions that PAC cannot express, such as chains: each hop is reached through the previous one,
-whatever the protocols (HTTP, HTTPS, SOCKS4, SOCKS5).
+whatever the protocols (HTTP, HTTPS, SOCKS4, SOCKS4a, SOCKS5). As with curl, SOCKS4 sends an IPv4 address resolved by
+pacman, while SOCKS4a (`socks4a`) and SOCKS5 let the proxy resolve the name.
 
 ```json
 {"version": 1, "decision": {"node": "return", "routes": [
@@ -75,9 +77,10 @@ cargo clippy -p pacman --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`tests/transit.rs` runs the `pacman` binary against real proxies in containers (two Squid instances, a SOCKS5 proxy
-with authentication, and a web server that also serves the PAC scripts and rulebooks): direct traffic, CONNECT,
-failover, chains of two and three proxies, wrong credentials, and PAC refresh. It needs Docker and is skipped without
-it, unless `PACMAN_REQUIRE_DOCKER=1` (set in CI).
+`tests/transit.rs` runs the `pacman` binary against real proxies in containers: two Squid instances, a SOCKS5 proxy
+with authentication, Dante (SOCKS4), stunnel (HTTPS proxy), curl as a client of pacman's TLS listener, and a web server
+that also serves the PAC scripts and rulebooks. It covers direct traffic, CONNECT, failover, chains of up to three
+proxies mixing HTTP, HTTPS and SOCKS, certificate verification with a test CA, wrong credentials, and PAC refresh.
+It needs Docker and is skipped without it, unless `PACMAN_REQUIRE_DOCKER=1` (set in CI).
 
 Minimum supported Rust version: 1.97.

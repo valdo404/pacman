@@ -83,6 +83,9 @@ struct ServeArgs {
     /// Do not verify TLS certificates of HTTPS upstream proxies
     #[arg(long)]
     upstream_insecure: bool,
+    /// PEM file of certificate authorities trusted for HTTPS upstream proxies, in addition to the system ones
+    #[arg(long)]
+    upstream_ca: Option<String>,
     /// Ignore http_proxy / https_proxy / all_proxy / no_proxy
     #[arg(long)]
     no_env: bool,
@@ -285,7 +288,11 @@ async fn analyze(args: AnalyzeArgs) -> Result<(), BoxError> {
 }
 
 async fn serve(args: ServeArgs) -> Result<(), BoxError> {
-    let connector = Arc::new(Connector::new(Duration::from_secs(args.connect_timeout), args.upstream_insecure));
+    let upstream_tls = upstream::UpstreamTls {
+        insecure: args.upstream_insecure,
+        ca: args.upstream_ca.as_deref().map(config::load_certs).transpose()?.unwrap_or_default(),
+    };
+    let connector = Arc::new(Connector::with_upstream_tls(Duration::from_secs(args.connect_timeout), upstream_tls));
 
     let fixed = if args.upstream_proxy.is_empty() {
         None

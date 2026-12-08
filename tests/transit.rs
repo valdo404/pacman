@@ -4,19 +4,23 @@
 //!
 //! ```text
 //!   test ──► pacman ──► squid1 (published) ──► squid2 ──► socks (user u / password p) ──► web
-//!                 └───────────────────────────────────────────────────────────────────► web (published)
+//!   curl ═TLS═►  │ ═TLS═► tls (stunnel, published) ──► squid2
+//!                ├─────► dante (SOCKS4 and SOCKS5, published)
+//!                └───────────────────────────────────────────────────────────────────► web (published)
 //! ```
 //!
-//! Only `squid1` and `web` are published on the host: reaching `squid2`, `socks` or the
-//! web server by its container name proves that the traffic went through the chain.
-//! `web` also serves the PAC scripts and rulebooks that pacman loads.
+//! `squid2` and `socks` are not published on the host: reaching them, or the web server by
+//! its container name, proves that the traffic went through the chain. The web server tells
+//! which container the request came from, and also serves the PAC scripts and rulebooks.
+//! `curl` runs in a container and uses pacman's TLS listener as an HTTPS proxy. Certificates
+//! come from a test CA generated for each run.
 //!
 //! The tests are skipped when Docker is not available, unless `PACMAN_REQUIRE_DOCKER=1`.
 
 use std::net::TcpListener as StdListener;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort, WaitFor};
+use testcontainers::core::{CmdWaitFor, ExecCommand, Host, IntoContainerPort, WaitFor};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, GenericImage, ImageExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,6 +28,51 @@ use tokio::net::TcpStream;
 
 const SQUID: (&str, &str) = ("ubuntu/squid", "latest");
 const SOCKS: (&str, &str) = ("serjs/go-socks5-proxy", "latest");
+const DANTE: (&str, &str) = ("wernight/dante", "latest");
+const STUNNEL: (&str, &str) = ("dweomer/stunnel", "latest");
+const CURL: (&str, &str) = ("curlimages/curl", "latest");
+
+/// A certificate authority for the run, and the files given to pacman.
+struct Pki {
+    ca: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+    dir: std::path::PathBuf,
+}
+
+impl Pki {
+    fn new() -> Pki {
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "pacman transit CA");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca = rcgen::CertifiedIssuer::self_signed(params, rcgen::KeyPair::generate().unwrap()).unwrap();
+        let dir = std::env::temp_dir().join(format!("pacman-transit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pki = Pki { ca, dir };
+        std::fs::write(pki.path("ca.pem"), pki.ca_pem()).unwrap();
+        pki
+    }
+
+    fn ca_pem(&self) -> String {
+        self.ca.pem()
+    }
+
+    /// A server certificate for `names` (DNS names or IP addresses): (certificate, key) in PEM.
+    fn leaf(&self, names: &[&str]) -> (String, String) {
+        let params = rcgen::CertificateParams::new(names.iter().map(|n| n.to_string()).collect::<Vec<_>>()).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.ca).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for Pki {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
 
 fn docker_available() -> bool {
     let available = Command::new("docker").arg("info").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
@@ -39,8 +88,12 @@ fn docker_available() -> bool {
 struct Lab {
     squid1_port: u16,
     web_port: u16,
+    dante_port: u16,
+    tls_port: u16,
     names: Names,
+    pki: Pki,
     web: ContainerAsync<GenericImage>,
+    client: ContainerAsync<GenericImage>,
     _proxies: Vec<ContainerAsync<GenericImage>>,
 }
 
@@ -49,6 +102,8 @@ struct Names {
     squid1: String,
     squid2: String,
     socks: String,
+    dante: String,
+    tls: String,
     web: String,
 }
 
@@ -61,8 +116,11 @@ impl Lab {
             squid1: format!("squid1-{id}"),
             squid2: format!("squid2-{id}"),
             socks: format!("socks-{id}"),
+            dante: format!("dante-{id}"),
+            tls: format!("tls-{id}"),
             web: format!("web-{id}"),
         };
+        let pki = Pki::new();
         let squid = |name: &str| {
             GenericImage::new(SQUID.0, SQUID.1)
                 .with_exposed_port(3128.tcp())
@@ -83,17 +141,52 @@ impl Lab {
             .with_wait_for(WaitFor::message_on_stderr("web server listening"))
             .with_network(&network)
             .with_container_name(&names.web)
-            .with_env_var("PEERS", format!("{} {} {}", names.squid1, names.squid2, names.socks))
+            .with_env_var("PEERS", format!("{} {} {} {}", names.squid1, names.squid2, names.socks, names.dante))
             .with_copy_to("/web.pl", include_bytes!("transit/web.pl").to_vec())
             .with_copy_to("/www/.keep", Vec::new())
             .with_cmd(["/web.pl", "80", "/www", "web"]);
 
-        let (squid1, squid2, socks, web) =
-            tokio::try_join!(squid(&names.squid1).start(), squid(&names.squid2).start(), socks.start(), web.start())
-                .expect("cannot start the containers");
+        // SOCKS4 and SOCKS5 without authentication
+        let dante = GenericImage::new(DANTE.0, DANTE.1)
+            .with_exposed_port(1080.tcp())
+            .with_wait_for(WaitFor::message_on_either_std("running"))
+            .with_network(&network)
+            .with_container_name(&names.dante);
+        // HTTPS proxy: TLS terminated by stunnel, in front of squid2
+        let (tls_cert, tls_key) = pki.leaf(&[&names.tls, "127.0.0.1"]);
+        let tls = GenericImage::new(STUNNEL.0, STUNNEL.1)
+            .with_exposed_port(443.tcp())
+            .with_wait_for(WaitFor::message_on_either_std("Configuration successful"))
+            .with_network(&network)
+            .with_container_name(&names.tls)
+            .with_env_var("STUNNEL_SERVICE", "proxy")
+            .with_env_var("STUNNEL_ACCEPT", "443")
+            .with_env_var("STUNNEL_CONNECT", format!("{}:3128", names.squid2))
+            .with_copy_to("/etc/stunnel/stunnel.pem", tls_cert.into_bytes())
+            .with_copy_to("/etc/stunnel/stunnel.key", tls_key.into_bytes());
+        // a real HTTPS client, talking to pacman's TLS listener on the host
+        let client = GenericImage::new(CURL.0, CURL.1)
+            .with_entrypoint("sleep")
+            .with_network(&network)
+            .with_host("host.docker.internal", Host::HostGateway)
+            .with_copy_to("/tmp/ca.pem", pki.ca_pem().into_bytes())
+            .with_cmd(["3600"]);
+
+        let (squid1, squid2, socks, web, dante, tls, client) = tokio::try_join!(
+            squid(&names.squid1).start(),
+            squid(&names.squid2).start(),
+            socks.start(),
+            web.start(),
+            dante.start(),
+            tls.start(),
+            client.start()
+        )
+        .expect("cannot start the containers");
         let squid1_port = squid1.get_host_port_ipv4(3128.tcp()).await.unwrap();
         let web_port = web.get_host_port_ipv4(80.tcp()).await.unwrap();
-        Lab { squid1_port, web_port, names, web, _proxies: vec![squid1, squid2, socks] }
+        let dante_port = dante.get_host_port_ipv4(1080.tcp()).await.unwrap();
+        let tls_port = tls.get_host_port_ipv4(443.tcp()).await.unwrap();
+        Lab { squid1_port, web_port, dante_port, tls_port, names, pki, web, client, _proxies: vec![squid1, squid2, socks, dante, tls] }
     }
 
     /// Writes a file served by the web container.
@@ -101,6 +194,16 @@ impl Lab {
         let write = ExecCommand::new(["perl", "-e", "open(F, '>', $ARGV[0]) or die; print F $ARGV[1]", &format!("/www/{path}"), content])
             .with_cmd_ready_condition(CmdWaitFor::exit_code(0));
         self.web.exec(write).await.unwrap_or_else(|e| panic!("cannot write {path}: {e}"));
+    }
+
+    /// Runs curl in the client container: (exit code, output).
+    async fn curl(&self, args: &[&str]) -> (i64, String) {
+        let mut command = vec!["curl", "-sS", "--max-time", "20"];
+        command.extend_from_slice(args);
+        let mut result = self.client.exec(ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit())).await.unwrap();
+        let mut output = String::from_utf8_lossy(&result.stdout_to_vec().await.unwrap()).into_owned();
+        output.push_str(&String::from_utf8_lossy(&result.stderr_to_vec().await.unwrap()));
+        (result.exit_code().await.unwrap().unwrap_or(-1), output)
     }
 
     fn url(&self, path: &str) -> String {
@@ -327,4 +430,87 @@ async fn transit() {
     }
     let (status, body) = get(&pacman_refresh, &format!("http://{web}/echo/refreshed")).await;
     assert_eq!((status, header(&body, "peer")), (200, Some(lab.names.squid1.as_str())), "{body}");
+
+    tls_and_socks4(&lab).await;
+}
+
+/// HTTPS proxies (first hop and inside a chain), SOCKS4, and pacman's TLS listener used by a real client.
+async fn tls_and_socks4(lab: &Lab) {
+    let Names { web, squid2, dante, tls, .. } = &lab.names;
+    let (squid1, dante_port, tls_port) = (lab.squid1_port, lab.dante_port, lab.tls_port);
+    let ca = lab.pki.path("ca.pem");
+
+    // HTTPS proxy as first hop, verified against the test CA
+    let https_first = format!("https://127.0.0.1:{tls_port}");
+    let pacman_https = pacman(&["--upstream-proxy", &https_first, "--upstream-ca", &ca], &[]).await;
+    let (status, body) = get(&pacman_https, &format!("http://{web}/echo/https-first")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(squid2.as_str())), "{body}");
+    let (status, body) = tunnel(&pacman_https, &format!("{web}:80")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(squid2.as_str())), "{body}");
+
+    // without the CA, the HTTPS proxy is not trusted
+    let pacman_untrusted = pacman(&["--upstream-proxy", &https_first], &[]).await;
+    let (status, body) = get(&pacman_untrusted, &format!("http://{web}/echo/untrusted")).await;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.contains("HTTPS 127.0.0.1"), "{body}");
+
+    // HTTPS proxy inside a chain: TLS inside the CONNECT tunnel of squid1, checked against the container name
+    let chain = format!("http://127.0.0.1:{squid1}>https://{tls}:443");
+    let pacman_chain = pacman(&["--upstream-proxy", &chain, "--upstream-ca", &ca], &[]).await;
+    let (status, body) = get(&pacman_chain, &format!("http://{web}/echo/https-chain")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(squid2.as_str())), "{body}");
+    let (status, body) = tunnel(&pacman_chain, &format!("{web}:80")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(squid2.as_str())), "{body}");
+
+    // SOCKS4 carries an IPv4 address that pacman resolves itself: target the web server by address
+    let web_ip = lab.web.get_bridge_ip_address().await.unwrap().to_string();
+    let pacman_socks4 = pacman(&["--upstream-proxy", &format!("socks4://127.0.0.1:{dante_port}")], &[]).await;
+    let (status, body) = get(&pacman_socks4, &format!("http://{web_ip}/echo/socks4")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(dante.as_str())), "{body}");
+    let (status, body) = tunnel(&pacman_socks4, &format!("{web_ip}:80")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(dante.as_str())), "{body}");
+    // a container name cannot be resolved on the host
+    let (status, body) = get(&pacman_socks4, &format!("http://{web}/echo/socks4")).await;
+    assert_eq!(status, 502, "{body}");
+
+    // HTTP > HTTPS > SOCKS4 chain
+    let chain = format!("http://127.0.0.1:{squid1}>https://{tls}:443>socks4://{dante}:1080");
+    let pacman_mixed = pacman(&["--upstream-proxy", &chain, "--upstream-ca", &ca], &[]).await;
+    let (status, body) = get(&pacman_mixed, &format!("http://{web_ip}/echo/mixed")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(dante.as_str())), "{body}");
+    let (status, body) = tunnel(&pacman_mixed, &format!("{web_ip}:80")).await;
+    assert_eq!((status, header(&body, "peer")), (200, Some(dante.as_str())), "{body}");
+
+    // pacman's TLS listener, used as an HTTPS proxy by curl running in a container
+    let (cert, key) = lab.pki.leaf(&["host.docker.internal", "127.0.0.1"]);
+    let (cert_path, key_path) = (lab.pki.path("listener.pem"), lab.pki.path("listener.key"));
+    std::fs::write(&cert_path, cert).unwrap();
+    std::fs::write(&key_path, key).unwrap();
+    let tls_listen = free_port();
+    let pacman_listener = pacman(
+        &[
+            "--upstream-proxy",
+            &format!("http://127.0.0.1:{squid1}"),
+            "--tls-listen",
+            &format!("0.0.0.0:{tls_listen}"),
+            "--cert",
+            &cert_path,
+            "--key",
+            &key_path,
+        ],
+        &[],
+    )
+    .await;
+    let proxy = format!("https://host.docker.internal:{tls_listen}");
+    let url = format!("http://{web}/echo/tls-listener");
+    let (code, out) = lab.curl(&["--proxy", &proxy, "--proxy-cacert", "/tmp/ca.pem", &url]).await;
+    assert_eq!((code, header(&out, "peer")), (0, Some(lab.names.squid1.as_str())), "{out}");
+    // CONNECT inside the TLS connection to pacman
+    let (code, out) = lab.curl(&["--proxy", &proxy, "--proxy-cacert", "/tmp/ca.pem", "--proxytunnel", &url]).await;
+    assert_eq!((code, header(&out, "peer")), (0, Some(lab.names.squid1.as_str())), "{out}");
+    assert!(header(&out, "via").is_none(), "{out}");
+    // the client checks pacman's certificate
+    let (code, out) = lab.curl(&["--proxy", &proxy, &url]).await;
+    assert_eq!(code, 60, "an untrusted certificate must be rejected: {out}");
+    drop(pacman_listener);
 }
